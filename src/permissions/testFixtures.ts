@@ -41,6 +41,7 @@ const BRANCH_MANAGER_A_PERMISSIONS: UserPermissions = {
     items: {
       monthlyReport: { actions: ['view', 'export'] },
       dailyReport: { actions: ['view', 'export'] },
+      attendanceRegister: { actions: ['view', 'export'] },
       shiftReport: { actions: ['view', 'export'] },
       employeeMasterReport: { actions: ['view', 'export'] },
     },

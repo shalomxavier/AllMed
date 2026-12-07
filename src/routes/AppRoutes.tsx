@@ -16,6 +16,7 @@ import { InsightsPage } from '@pages/Attendance/InsightsPage';
 import { ChangeTrackerPage } from '@pages/Attendance/ChangeTrackerPage';
 import { MonthlyReportPreviewPage } from '@pages/Attendance/MonthlyReportPreviewPage';
 import { DailyReportPreviewPage } from '@pages/Attendance/DailyReportPreviewPage';
+import { AttendanceRegisterPreviewPage } from '@pages/Attendance/AttendanceRegisterPreviewPage';
 import { ShiftReportPreviewPage } from '@pages/Attendance/ShiftReportPreviewPage';
 import { EmployeeMasterPreviewPage } from '@pages/Attendance/EmployeeMasterPreviewPage';
 import { UsersPage } from '@pages/Users/UsersPage';
@@ -93,6 +94,16 @@ const AppRoutesContent: React.FC = () => {
           <ProtectedRoute>
             <RoleProtectedRoute>
               <DailyReportPreviewPage />
+            </RoleProtectedRoute>
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/attendance/reports/preview/register"
+        element={
+          <ProtectedRoute>
+            <RoleProtectedRoute>
+              <AttendanceRegisterPreviewPage />
             </RoleProtectedRoute>
           </ProtectedRoute>
         }

@@ -49,6 +49,7 @@ export const PERMISSION_MODULES: PermissionModule[] = [
     items: [
       { key: 'monthlyReport', label: 'Monthly Work Duration', actions: ['view', 'export'] },
       { key: 'dailyReport', label: 'Daily Attendance', actions: ['view', 'export'] },
+      { key: 'attendanceRegister', label: 'Attendance Register', actions: ['view', 'export'] },
       { key: 'shiftReport', label: 'Shift Report', actions: ['view', 'export'] },
       { key: 'employeeMasterReport', label: 'Employee Master', actions: ['view', 'export'] },
     ],
@@ -162,6 +163,7 @@ const BRANCH_MANAGER_PERMISSIONS: UserPermissions = {
     items: {
       monthlyReport: { actions: ['view', 'export'] },
       dailyReport: { actions: ['view', 'export'] },
+      attendanceRegister: { actions: ['view', 'export'] },
       shiftReport: { actions: ['view', 'export'] },
       employeeMasterReport: { actions: ['view', 'export'] },
     },

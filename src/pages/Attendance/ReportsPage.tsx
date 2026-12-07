@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { ArrowLeft, Download, Eye } from 'lucide-react';
 import { collection, getDocs, getFirestore, query, where } from 'firebase/firestore';
 import {
+  exportAttendanceRegister,
   exportAttendanceReport,
   exportDailyAttendanceRecords,
   exportEmployeeMaster,
@@ -20,6 +21,8 @@ export const ReportsPage: React.FC = () => {
   const canExportMonthlyReport = checkPermission('reports', 'monthlyReport', 'export');
   const canViewDailyReport = checkPermission('reports', 'dailyReport', 'view');
   const canExportDailyReport = checkPermission('reports', 'dailyReport', 'export');
+  const canViewAttendanceRegister = checkPermission('reports', 'attendanceRegister', 'view');
+  const canExportAttendanceRegister = checkPermission('reports', 'attendanceRegister', 'export');
   const canViewShiftReport = checkPermission('reports', 'shiftReport', 'view');
   const canExportShiftReport = checkPermission('reports', 'shiftReport', 'export');
   const canViewEmployeeMaster = checkPermission('reports', 'employeeMasterReport', 'view');
@@ -30,6 +33,9 @@ export const ReportsPage: React.FC = () => {
   const [dailyFromDate, setDailyFromDate] = useState('');
   const [dailyToDate, setDailyToDate] = useState('');
   const [dailyLocation, setDailyLocation] = useState('');
+  const [registerFromDate, setRegisterFromDate] = useState('');
+  const [registerToDate, setRegisterToDate] = useState('');
+  const [registerLocation, setRegisterLocation] = useState('');
   const [shiftFromDate, setShiftFromDate] = useState('');
   const [shiftToDate, setShiftToDate] = useState('');
   const [shiftLocation, setShiftLocation] = useState('');
@@ -37,6 +43,7 @@ export const ReportsPage: React.FC = () => {
   const [employeeMasterStatus, setEmployeeMasterStatus] = useState('Active');
   const [exporting, setExporting] = useState(false);
   const [exportingDaily, setExportingDaily] = useState(false);
+  const [exportingRegister, setExportingRegister] = useState(false);
   const [exportingShift, setExportingShift] = useState(false);
   const [exportingEmployeeMaster, setExportingEmployeeMaster] = useState(false);
   const [branchOptions, setBranchOptions] = useState<string[]>([]);
@@ -53,6 +60,7 @@ export const ReportsPage: React.FC = () => {
           setManagerBranchName(branchName);
           setMonthlyLocation(branchName);
           setDailyLocation(branchName);
+          setRegisterLocation(branchName);
           setShiftLocation(branchName);
           setEmployeeMasterLocation(branchName);
         } catch (err) {
@@ -86,6 +94,8 @@ export const ReportsPage: React.FC = () => {
     setMonthlyToDate(to);
     setDailyFromDate(from);
     setDailyToDate(to);
+    setRegisterFromDate(from);
+    setRegisterToDate(to);
     setShiftFromDate(from);
     setShiftToDate(to);
   }, []);
@@ -128,6 +138,26 @@ export const ReportsPage: React.FC = () => {
       location: dailyLocation,
     });
     window.open(`/attendance/reports/preview/daily?${params.toString()}`, '_blank');
+  };
+
+  const handleRegisterExport = async () => {
+    if (!registerFromDate || !registerToDate) return;
+    setExportingRegister(true);
+    try {
+      await exportAttendanceRegister(registerFromDate, registerToDate, registerLocation);
+    } finally {
+      setExportingRegister(false);
+    }
+  };
+
+  const handleRegisterView = () => {
+    if (!registerFromDate || !registerToDate) return;
+    const params = new URLSearchParams({
+      from: registerFromDate,
+      to: registerToDate,
+      location: registerLocation,
+    });
+    window.open(`/attendance/reports/preview/register?${params.toString()}`, '_blank');
   };
 
   const handleShiftExport = async () => {
@@ -330,6 +360,82 @@ export const ReportsPage: React.FC = () => {
                 >
                   <Download size={16} />
                   {exportingDaily ? 'Exporting...' : 'Export Attendance Log'}
+                </button>
+              )}
+            </div>
+          </div>
+          )}
+
+          {/* Attendance Register */}
+          {(canViewAttendanceRegister || canExportAttendanceRegister) && (
+          <div className="card p-6">
+            <h2 className="text-lg font-medium text-secondary-900 mb-2">Attendance Register</h2>
+            <p className="text-sm text-secondary-500 mb-4">Day-wise present / absent register with week-off and leave codes.</p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
+              <div>
+                <label htmlFor="registerFromDate" className="block text-sm font-medium text-secondary-700 mb-1">From Date</label>
+                <input
+                  id="registerFromDate"
+                  type="date"
+                  value={registerFromDate}
+                  max={registerToDate || undefined}
+                  onChange={(e) => { const v = e.target.value; setRegisterFromDate(v); if (v) setRegisterToDate((t) => (t && t < v ? '' : t)); }}
+                  className="w-full px-3 py-2 bg-white border border-secondary-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+                />
+              </div>
+              <div>
+                <label htmlFor="registerToDate" className="block text-sm font-medium text-secondary-700 mb-1">To Date</label>
+                <input
+                  id="registerToDate"
+                  type="date"
+                  value={registerToDate}
+                  min={registerFromDate || undefined}
+                  disabled={!registerFromDate}
+                  onChange={(e) => setRegisterToDate(e.target.value)}
+                  className="w-full px-3 py-2 bg-white border border-secondary-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent disabled:bg-secondary-100 disabled:cursor-not-allowed"
+                />
+              </div>
+              <div>
+                <label htmlFor="registerLocation" className="block text-sm font-medium text-secondary-700 mb-1">Branch</label>
+                <select
+                  id="registerLocation"
+                  value={registerLocation}
+                  onChange={(e) => setRegisterLocation(e.target.value)}
+                  disabled={isBranchManager}
+                  className="w-full px-3 py-2 bg-white border border-secondary-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent disabled:bg-secondary-100 disabled:cursor-not-allowed"
+                >
+                  {isBranchManager ? (
+                    <option value={managerBranchName ?? ''}>{managerBranchName || 'No branch assigned'}</option>
+                  ) : (
+                    <>
+                      <option value="">All Branches</option>
+                      {branchOptions.map((b) => (
+                        <option key={b} value={b}>{b}</option>
+                      ))}
+                    </>
+                  )}
+                </select>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-3">
+              {canViewAttendanceRegister && (
+                <button
+                  onClick={handleRegisterView}
+                  disabled={!registerFromDate || !registerToDate}
+                  className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-pink-700 bg-pink-50 border border-pink-200 rounded-lg hover:bg-pink-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Eye size={16} />
+                  View Register
+                </button>
+              )}
+              {canExportAttendanceRegister && (
+                <button
+                  onClick={handleRegisterExport}
+                  disabled={!registerFromDate || !registerToDate || exportingRegister}
+                  className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-primary-600 rounded-lg hover:bg-primary-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Download size={16} />
+                  {exportingRegister ? 'Exporting...' : 'Export Register'}
                 </button>
               )}
             </div>

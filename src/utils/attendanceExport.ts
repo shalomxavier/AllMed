@@ -11,6 +11,7 @@ import {
   type ShiftTiming,
   type TimedPunch,
 } from '@/utils/shiftAttendance';
+import { getStoredLeaveDates, type StoredLeaveRecord } from '@/utils/leaveLimits';
 
 const worksheetColumnLetter = (col: number): string => {
   let result = '';
@@ -1105,6 +1106,402 @@ export const exportDailyAttendanceRecords = async (fromDate: string, exportToDat
     document.body.removeChild(link);
   } catch (error) {
     console.error('Error exporting daily attendance records:', error);
+  }
+};
+
+export type AttendanceRegisterCellKind = 'present' | 'absent' | 'offTaken' | 'offWorked' | 'empty';
+
+export interface AttendanceRegisterCell {
+  label: string;
+  kind: AttendanceRegisterCellKind;
+}
+
+export interface AttendanceRegisterEmployee {
+  code: string;
+  name: string;
+  department: string;
+  location: string;
+  cells: AttendanceRegisterCell[];
+  presentDays: number;
+  offsAssigned: number;
+  offsTaken: number;
+  absentDays: number;
+}
+
+export interface AttendanceRegisterData {
+  locationLabel: string;
+  formattedFromDate: string;
+  formattedToDate: string;
+  dateRange: string[];
+  dateLabels: string[];
+  sundays: boolean[];
+  employees: AttendanceRegisterEmployee[];
+}
+
+export const getAttendanceRegisterData = async (fromDate: string, exportToDate: string, location = ''): Promise<AttendanceRegisterData | null> => {
+  if (!fromDate || !exportToDate) return null;
+
+  interface RegisterEmployeeRecord {
+    employeeCode?: string;
+    employeeCodeInDevice?: string;
+    employeeName?: string;
+    department?: string;
+    workLocation?: string;
+    employmentStatus?: string;
+  }
+
+  const employeesSnapshot = await getDocs(collection(db, 'employees'));
+  const employees: RegisterEmployeeRecord[] = [];
+  employeesSnapshot.forEach((doc) => {
+    const data = doc.data();
+    employees.push({
+      employeeCode: data.employeeCode,
+      employeeCodeInDevice: data.employeeCodeInDevice,
+      employeeName: data.employeeName,
+      department: data.department,
+      workLocation: data.workLocation,
+      employmentStatus: data.employmentStatus,
+    });
+  });
+
+  const branchFilteredEmployees = location
+    ? employees.filter((e) => e.workLocation === location)
+    : employees;
+
+  const employeeCodes = branchFilteredEmployees.flatMap((employee) =>
+    [employee.employeeCode, employee.employeeCodeInDevice]
+      .filter((code): code is string => Boolean(code))
+      .map((code) => code.toString())
+  );
+
+  const punches = await fetchRawPunchesForEmployees(fromDate, exportToDate, employeeCodes);
+
+  // Leaves (including week offs). getStoredLeaveDates expands recurring
+  // `days`-based week-off records as well as explicit dates/from-to ranges.
+  const leavesSnapshot = await getDocs(collection(db, 'leaves'));
+  const leaveMap: Record<string, Record<string, { code: string; duration: 'full_day' | 'half_day'; halfDayPeriod?: 'first_half' | 'second_half' }>> = {};
+  leavesSnapshot.forEach((doc) => {
+    const data = doc.data();
+    const empCode = (data.employeeCode ?? '').toString().trim().toLowerCase();
+    if (!empCode) return;
+
+    const code = getLeaveCode(data.type ?? '', data.reason ?? '');
+    if (!code) return;
+
+    const leaveDates = getStoredLeaveDates(data as StoredLeaveRecord, fromDate, exportToDate);
+    if (leaveDates.length === 0) return;
+
+    if (!leaveMap[empCode]) leaveMap[empCode] = {};
+    leaveDates.forEach((dateStr) => {
+      const duration: 'full_day' | 'half_day' = data.duration === 'half_day' ? 'half_day' : 'full_day';
+      const next = { code, duration, halfDayPeriod: data.halfDayPeriod };
+      const existing = leaveMap[empCode][dateStr];
+      if (!existing || duration === 'full_day') leaveMap[empCode][dateStr] = next;
+    });
+  });
+
+  // Shift assignments per employee code, for scheduled-day (A vs blank) and
+  // night-shift punch attribution.
+  const shiftsSnapshot = await getDocs(collection(db, 'shifts'));
+  const shiftsByCode: Record<string, { fromDate: string; toDate: string; startTime: string; endTime: string }[]> = {};
+  shiftsSnapshot.forEach((doc) => {
+    const data = doc.data();
+    const shiftEmployees: { employeeCode?: string; fromDate?: string; toDate?: string }[] = data.employees ?? [];
+    shiftEmployees.forEach((emp) => {
+      const code = (emp.employeeCode ?? '').toString().trim().toLowerCase();
+      if (code) {
+        if (!shiftsByCode[code]) shiftsByCode[code] = [];
+        shiftsByCode[code].push({
+          fromDate: emp.fromDate ?? '',
+          toDate: emp.toDate ?? '',
+          startTime: data.startTime ?? '',
+          endTime: data.endTime ?? '',
+        });
+      }
+    });
+  });
+
+  const dateRange = generateDateRange(fromDate, exportToDate);
+  const sundays = dateRange.map((dateStr) => new Date(`${dateStr}T00:00:00Z`).getUTCDay() === 0);
+  const dateLabels = dateRange.map((dateStr) => String(new Date(`${dateStr}T00:00:00Z`).getUTCDate()));
+
+  // Keep employees with any punch, shift, or leave in range (inactive only
+  // when they punched — same convention as the other reports).
+  const filteredEmployees = branchFilteredEmployees.filter((employee) => {
+    const recordCodes = [employee.employeeCode, employee.employeeCodeInDevice]
+      .filter((code): code is string => Boolean(code))
+      .map((code) => code.toString().trim().toLowerCase());
+    if (recordCodes.length === 0) return false;
+    const hasPunch = punches.some((p) => recordCodes.includes((p.userId ?? '').trim().toLowerCase()));
+    if (hasPunch) return true;
+    if ((employee.employmentStatus ?? '').toString().trim().toLowerCase() === 'inactive') return false;
+
+    const key = (employee.employeeCode ?? '').toString().trim().toLowerCase();
+    const hasShift = (shiftsByCode[key] ?? []).some((s) =>
+      (!s.fromDate || s.fromDate <= exportToDate) && (!s.toDate || s.toDate >= fromDate)
+    );
+    const hasLeave = Object.keys(leaveMap[key] ?? {}).length > 0;
+    return hasShift || hasLeave;
+  });
+
+  const registerEmployees: AttendanceRegisterEmployee[] = filteredEmployees.map((employee) => {
+    const recordCodes = [employee.employeeCode, employee.employeeCodeInDevice]
+      .filter((code): code is string => Boolean(code))
+      .map((code) => code.toString().trim().toLowerCase());
+    const empPunches = punches.filter((p) => recordCodes.includes((p.userId ?? '').trim().toLowerCase()));
+    const key = (employee.employeeCode ?? '').toString().trim().toLowerCase();
+    const empLeaveMap = leaveMap[key] ?? {};
+    const employeeShifts = shiftsByCode[key] ?? [];
+
+    // Punch IDs already claimed by a previous night-shift date.
+    const claimedPunchIds = new Set<string>();
+
+    const cells: AttendanceRegisterCell[] = dateRange.map((dateStr) => {
+      const leave = empLeaveMap[dateStr];
+      const dayShifts = employeeShifts.filter((s) =>
+        (!s.fromDate || dateStr >= s.fromDate) && (!s.toDate || dateStr <= s.toDate)
+      );
+      const dayPunches = empPunches.filter((p) => {
+        if (claimedPunchIds.has(p.id)) return false;
+        const d = toDate(p.logDate);
+        return d ? d.toISOString().split('T')[0] === dateStr : false;
+      });
+
+      // Any assigned off/leave type: yellow when taken (no punches), green
+      // when the employee worked on the off day anyway.
+      const offLabel = leave
+        ? leave.duration === 'half_day'
+          ? `${leave.code} / ${leave.halfDayPeriod === 'first_half' ? 'HD-1' : 'HD-2'}`
+          : leave.code
+        : null;
+
+      if (dayPunches.length === 0) {
+        if (offLabel) {
+          return { label: leave!.duration === 'half_day' ? `${offLabel} / A` : offLabel, kind: 'offTaken' };
+        }
+        return dayShifts.length > 0
+          ? { label: 'A', kind: 'absent' }
+          : { label: '', kind: 'empty' };
+      }
+
+      // For night shifts, claim next-day OUT punches so they are not also
+      // counted as presence on the following day (same rule as the monthly report).
+      const nightShifts = dayShifts.filter(isNightTiming);
+      if (nightShifts.length > 0) {
+        const nextDay = new Date(dateStr + 'T00:00:00Z');
+        nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+        const nextDateStr = nextDay.toISOString().split('T')[0];
+        const cutoffMin = Math.max(...nightShifts.map((shift) => timeToMinutes(shift.endTime))) + 120;
+        empPunches.forEach((p) => {
+          if (claimedPunchIds.has(p.id) || p.direction !== 'out') return;
+          const d = toDate(p.logDate);
+          if (!d || d.toISOString().split('T')[0] !== nextDateStr) return;
+          if (d.getUTCHours() * 60 + d.getUTCMinutes() <= cutoffMin) claimedPunchIds.add(p.id);
+        });
+      }
+
+      return offLabel
+        ? { label: offLabel, kind: 'offWorked' }
+        : { label: 'P', kind: 'present' };
+    });
+
+    let presentDays = 0;
+    let offsAssigned = 0;
+    let offsTaken = 0;
+    let absentDays = 0;
+    cells.forEach((cell) => {
+      if (cell.kind === 'present' || cell.kind === 'offWorked') presentDays++;
+      if (cell.kind === 'absent') absentDays++;
+      if (cell.kind === 'offTaken' || cell.kind === 'offWorked') offsAssigned++;
+      if (cell.kind === 'offTaken') offsTaken++;
+    });
+
+    return {
+      code: (employee.employeeCode ?? employee.employeeCodeInDevice ?? '').toString().toUpperCase(),
+      name: (employee.employeeName ?? '').toString().toUpperCase(),
+      department: (employee.department ?? '').toString(),
+      location: (employee.workLocation ?? '').toString(),
+      cells,
+      presentDays,
+      offsAssigned,
+      offsTaken,
+      absentDays,
+    };
+  });
+
+  return {
+    locationLabel: (location || 'All Locations').toUpperCase(),
+    formattedFromDate: new Date(fromDate + 'T00:00:00Z').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
+    formattedToDate: new Date(exportToDate + 'T00:00:00Z').toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }),
+    dateRange,
+    dateLabels,
+    sundays,
+    employees: registerEmployees,
+  };
+};
+
+const writeAttendanceRegisterSheet = (
+  worksheet: ExcelJS.Worksheet,
+  locationLabel: string,
+  formattedFromDate: string,
+  formattedToDate: string,
+  dateLabels: string[],
+  sundays: boolean[],
+  employees: AttendanceRegisterEmployee[]
+): void => {
+  const fixedColumns = 3; // Emp Code, Name, Dept
+  const totalColumns = 4; // Present / Offs Assigned / Offs Taken / Absent (no off)
+  const colCount = fixedColumns + dateLabels.length + totalColumns;
+  const endCol = worksheetColumnLetter(colCount);
+
+  const headerFill = { type: 'pattern' as const, pattern: 'solid' as const, fgColor: { argb: 'FFE7F3FF' } };
+  const dateFill = { type: 'pattern' as const, pattern: 'solid' as const, fgColor: { argb: 'FFE8F0F8' } };
+  const sundayFill = { type: 'pattern' as const, pattern: 'solid' as const, fgColor: { argb: 'FFFFA726' } };
+  const titleFill = { type: 'pattern' as const, pattern: 'solid' as const, fgColor: { argb: 'FFF0F4F8' } };
+  const rangeFill = { type: 'pattern' as const, pattern: 'solid' as const, fgColor: { argb: 'FFE8F0F8' } };
+  const thinBorder = { style: 'thin' as const, color: { argb: 'FFCCCCCC' } };
+  const bordered = { top: thinBorder, left: thinBorder, bottom: thinBorder, right: thinBorder };
+
+  const cellFills: Record<AttendanceRegisterCellKind, { fill?: ExcelJS.Fill; font: Partial<ExcelJS.Font> }> = {
+    present: { font: { size: 10, color: { argb: 'FF333333' } } },
+    absent: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDC3545' } }, font: { bold: true, size: 10, color: { argb: 'FFFFFFFF' } } },
+    offTaken: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } }, font: { bold: true, size: 10, color: { argb: 'FF333333' } } },
+    offWorked: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF28A745' } }, font: { bold: true, size: 10, color: { argb: 'FFFFFFFF' } } },
+    empty: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } }, font: { size: 10, color: { argb: 'FF333333' } } },
+  };
+
+  let currentRow = 1;
+
+  worksheet.mergeCells(`A${currentRow}:${endCol}${currentRow}`);
+  const locationCell = worksheet.getCell(`A${currentRow}`);
+  locationCell.value = locationLabel;
+  locationCell.font = { bold: true, size: 14, color: { argb: 'FF333333' } };
+  locationCell.fill = titleFill;
+  locationCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  currentRow++;
+
+  worksheet.mergeCells(`A${currentRow}:${endCol}${currentRow}`);
+  const titleCell = worksheet.getCell(`A${currentRow}`);
+  titleCell.value = 'ATTENDANCE REGISTER';
+  titleCell.font = { bold: true, size: 16, color: { argb: 'FF333333' } };
+  titleCell.fill = titleFill;
+  titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  currentRow++;
+
+  worksheet.mergeCells(`A${currentRow}:${endCol}${currentRow}`);
+  const dateRangeCell = worksheet.getCell(`A${currentRow}`);
+  dateRangeCell.value = `${formattedFromDate.toUpperCase()} TO ${formattedToDate.toUpperCase()}`;
+  dateRangeCell.font = { bold: true, size: 12, color: { argb: 'FF333333' } };
+  dateRangeCell.fill = rangeFill;
+  dateRangeCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  currentRow++;
+
+  // Empty row
+  currentRow++;
+
+  const totalColumnStart = fixedColumns + dateLabels.length + 1;
+  const totalHeaders = ['PRESENT', 'OFFS ASSIGNED', 'OFFS TAKEN', 'ABSENT (NO OFF)'] as const;
+
+  // Header row: day-of-month numbers (Sundays highlighted)
+  const dateRow = worksheet.getRow(currentRow);
+  ['Emp Code', 'Name', 'Dept'].forEach((header, index) => {
+    const cell = dateRow.getCell(index + 1);
+    cell.value = header;
+    cell.font = { bold: true, size: 10, color: { argb: 'FF333333' } };
+    cell.fill = headerFill;
+    cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    cell.border = bordered;
+  });
+  dateLabels.forEach((label, index) => {
+    const cell = dateRow.getCell(fixedColumns + index + 1);
+    cell.value = Number(label);
+    cell.font = { bold: true, size: 10, color: { argb: 'FF333333' } };
+    cell.fill = sundays[index] ? sundayFill : dateFill;
+    cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    cell.border = bordered;
+  });
+  totalHeaders.forEach((header, index) => {
+    const cell = dateRow.getCell(totalColumnStart + index);
+    cell.value = header;
+    cell.font = { bold: true, size: 10, color: { argb: 'FF333333' } };
+    cell.fill = headerFill;
+    cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    cell.border = bordered;
+  });
+  currentRow++;
+
+  // Data rows
+  employees.forEach((emp) => {
+    const row = worksheet.getRow(currentRow);
+    const fixedValues = [emp.code, emp.name, emp.department];
+    fixedValues.forEach((value, index) => {
+      const cell = row.getCell(index + 1);
+      cell.value = value;
+      cell.font = { size: 10, color: { argb: 'FF333333' } };
+      cell.alignment = { horizontal: index === 1 ? 'left' : 'center', vertical: 'middle' };
+      cell.border = bordered;
+    });
+    emp.cells.forEach((registerCell, index) => {
+      const cell = row.getCell(fixedColumns + index + 1);
+      cell.value = registerCell.label;
+      const style = cellFills[registerCell.kind];
+      if (style.fill) cell.fill = style.fill;
+      cell.font = style.font;
+      cell.alignment = { horizontal: 'center', vertical: 'middle' };
+      cell.border = bordered;
+    });
+    [emp.presentDays, emp.offsAssigned, emp.offsTaken, emp.absentDays].forEach((value, index) => {
+      const cell = row.getCell(totalColumnStart + index);
+      cell.value = value;
+      cell.font = { bold: true, size: 10, color: { argb: 'FF333333' } };
+      cell.fill = rangeFill;
+      cell.alignment = { horizontal: 'center', vertical: 'middle' };
+      cell.border = bordered;
+    });
+    currentRow++;
+  });
+
+  // Column widths
+  worksheet.getColumn(1).width = 12;
+  worksheet.getColumn(2).width = 25;
+  worksheet.getColumn(3).width = 16;
+  for (let i = fixedColumns + 1; i <= fixedColumns + dateLabels.length; i++) {
+    worksheet.getColumn(i).width = 5.5;
+  }
+  for (let i = totalColumnStart; i <= colCount; i++) {
+    worksheet.getColumn(i).width = 14;
+  }
+};
+
+export const exportAttendanceRegister = async (fromDate: string, exportToDate: string, location = ''): Promise<void> => {
+  const reportData = await getAttendanceRegisterData(fromDate, exportToDate, location);
+  if (!reportData) return;
+
+  try {
+    const { formattedFromDate, formattedToDate, dateLabels, sundays, employees } = reportData;
+
+    const workbook = new ExcelJS.Workbook();
+    const usedSheetNames = new Set<string>();
+    const groups = employees.length > 0
+      ? groupByLocation(employees, (e) => e.location, (e) => e.name)
+      : [{ location: location || 'All Locations', items: [] as AttendanceRegisterEmployee[] }];
+    for (const group of groups) {
+      const worksheet = workbook.addWorksheet(sheetNameForLocation(group.location, usedSheetNames));
+      writeAttendanceRegisterSheet(worksheet, group.location.toUpperCase(), formattedFromDate, formattedToDate, dateLabels, sundays, group.items);
+    }
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const link = document.createElement('a');
+    const url = URL.createObjectURL(blob);
+    link.setAttribute('href', url);
+    link.setAttribute('download', `attendance_register_${fromDate}_to_${exportToDate}.xlsx`);
+    link.style.visibility = 'hidden';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  } catch (error) {
+    console.error('Error exporting attendance register:', error);
   }
 };
 
