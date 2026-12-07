@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Lightbulb, X, ArrowLeft } from 'lucide-react';
 import { Timestamp, collection, getDocs, getFirestore, orderBy, query, where } from 'firebase/firestore';
 import { PageContainer, RedSpinner } from '@/components/common';
-import { PieChart } from '@/pages/DMS/dashboard/PieChart';
+import { ChartBreakdown, PieChart } from '@/pages/DMS/dashboard/PieChart';
 import { useAuthContext } from '@/contexts/AuthContext';
 import { useRole } from '@/permissions';
 
@@ -58,12 +58,18 @@ interface ChartEmployee {
 }
 
 interface AttendanceChart {
+  totalActiveEmployees?: number;
+  assignedPresentCount?: number;
+  assignedTotalCount?: number;
+  assignedPresentEmployees?: ChartEmployee[];
+  assignedAbsentEmployees?: ChartEmployee[];
   key: string;
   title: string;
   data: Array<{ label: string; value: number; color: string; total?: number }>;
   employeesByDesignation: Record<string, ChartEmployee[]>;
   employeesByDepartment?: Record<string, ChartEmployee[]>;
   departmentData?: Array<{ label: string; value: number; color: string; total?: number }>;
+  departmentShiftRows?: [string, DepartmentShiftCounts][];
   emptyText: string;
 }
 
@@ -210,15 +216,86 @@ const isOnLeaveOrWeekOff = (employeeCode: string, dateStr: string, leaves: Leave
 
 const getToday = (): string => formatLocalDate(new Date());
 
-const ALL_EMPLOYEES_KEY = 'all';
+type OpenEmployeeGroup = (group: { chartTitle: string; groupLabel: string; employees: ChartEmployee[] }) => void;
 
+const flattenChartEmployees = (employeesByGroup?: Record<string, ChartEmployee[]>): ChartEmployee[] =>
+  Object.values(employeesByGroup ?? {}).flat().sort((a, b) => a.name.localeCompare(b.name));
+
+const renderCountLink = (
+  value: number,
+  employees: ChartEmployee[] | undefined,
+  numberClass: string,
+  group: { chartTitle: string; groupLabel: string },
+  openGroup: OpenEmployeeGroup,
+) =>
+  employees && employees.length > 0 ? (
+    <button
+      type="button"
+      onClick={() => openGroup({ ...group, employees })}
+      className={`${numberClass} underline underline-offset-2 hover:text-primary-600`}
+    >
+      {value}
+    </button>
+  ) : (
+    <span className={numberClass}>{value}</span>
+  );
+
+const chartCountSuffix = (chart: AttendanceChart): string =>
+  chart.key === 'assigned' ? 'total employees are assigned' : 'total employees are present';
+
+const chartCenterClass = (chart: AttendanceChart): string =>
+  chart.key === 'assigned' ? 'fill-info-600' : 'fill-success-600';
+
+const activeTotalClass = 'text-sm font-semibold text-secondary-700';
+
+const renderTotalsSummary = (chart: AttendanceChart, openGroup: OpenEmployeeGroup) => {
+  if (chart.totalActiveEmployees === undefined) return undefined;
+  const total = chart.data.reduce((sum, item) => sum + item.value, 0);
+  return (
+    <div className="text-center">
+      {chart.key === 'assigned' ? (
+        renderCountLink(total, flattenChartEmployees(chart.employeesByDesignation), 'text-lg font-bold text-info-600', { chartTitle: chart.title, groupLabel: 'Assigned Employees' }, openGroup)
+      ) : (
+        renderCountLink(total, flattenChartEmployees(chart.employeesByDesignation), 'text-lg font-bold text-success-600', { chartTitle: chart.title, groupLabel: 'Present Employees' }, openGroup)
+      )}
+      <span className="text-sm text-secondary-600"> out of </span>
+      <span className={activeTotalClass}>{chart.totalActiveEmployees}</span>
+      <span className="text-sm text-secondary-600"> {chartCountSuffix(chart)}</span>
+    </div>
+  );
+};
+
+const renderAssignedPresenceSummary = (chart: AttendanceChart, openGroup: OpenEmployeeGroup) => {
+  if (chart.key !== 'actual' || chart.assignedTotalCount === undefined) return undefined;
+  return (
+    <>
+      <div className="text-center">
+        {renderCountLink(chart.assignedPresentCount ?? 0, chart.assignedPresentEmployees, 'text-lg font-bold text-violet-600', { chartTitle: 'Actual', groupLabel: 'Assigned Employees present' }, openGroup)}
+        <span className="text-sm text-secondary-600"> of </span>
+        <span className="text-sm font-semibold text-secondary-900">{chart.assignedTotalCount}</span>
+        <span className="text-sm text-secondary-600"> assigned employees present</span>
+      </div>
+      {(chart.assignedAbsentEmployees?.length ?? 0) > 0 && (
+        <div className="text-center">
+          <button
+            type="button"
+            onClick={() => openGroup({ chartTitle: 'Absent', groupLabel: 'Absent Employees', employees: chart.assignedAbsentEmployees ?? [] })}
+            className="text-sm text-info-600 underline underline-offset-2 hover:text-primary-600"
+          >
+            View absent employees
+          </button>
+        </div>
+      )}
+    </>
+  );
+};
 const SHIFT_COLUMNS: { key: keyof DepartmentShiftCounts; title: string; sub: string; headerBg: string; headerText: string }[] = [
   { key: 'morning', title: 'Morning', sub: '8 AM–4 PM', headerBg: 'bg-green-100', headerText: 'text-green-800' },
   { key: 'mid', title: 'Mid', sub: '4 PM–12 AM', headerBg: 'bg-orange-100', headerText: 'text-orange-800' },
   { key: 'night', title: 'Night', sub: '10 PM–8 AM', headerBg: 'bg-indigo-100', headerText: 'text-indigo-800' },
 ];
 
-const DepartmentShiftTable: React.FC<{ rows: [string, DepartmentShiftCounts][]; employeesByDepartment: Record<string, ChartEmployee[]> }> = ({ rows, employeesByDepartment }) => {
+const DepartmentShiftTable: React.FC<{ rows: [string, DepartmentShiftCounts][]; employeesByDepartment: Record<string, ChartEmployee[]>; title?: string }> = ({ rows, employeesByDepartment, title = 'Department-wise Shift Availability' }) => {
   const totals = useMemo(() => rows.reduce((acc, [, counts]) => {
     acc.morning += counts.morning;
     acc.mid += counts.mid;
@@ -234,7 +311,7 @@ const DepartmentShiftTable: React.FC<{ rows: [string, DepartmentShiftCounts][]; 
   return (
     <>
       <div className="card p-5 bg-white border border-secondary-200 mb-6">
-        <h3 className="text-lg font-semibold text-secondary-900 mb-4">Department-wise Shift Availability</h3>
+        <h3 className="text-lg font-semibold text-secondary-900 mb-4">{title}</h3>
         <div className="overflow-x-auto">
           <table className="w-full text-sm border-collapse">
             <thead>
@@ -257,9 +334,18 @@ const DepartmentShiftTable: React.FC<{ rows: [string, DepartmentShiftCounts][]; 
                     onClick={() => hasEmployees && setSelectedDepartment(department)}
                     className={`border-b border-secondary-200 ${hasEmployees ? 'cursor-pointer hover:bg-secondary-100' : 'hover:bg-secondary-50'}`}
                   >
-                    <td className="px-3 py-2 font-medium text-secondary-900 border border-secondary-200">{department}</td>
+                    <td className={`px-3 py-2 font-medium border border-secondary-200 ${hasEmployees ? 'text-info-600 underline underline-offset-2 hover:text-purple-600' : 'text-secondary-900'}`}>{department}</td>
                     {SHIFT_COLUMNS.map((col) => (
-                      <td key={col.key} className="px-3 py-2 text-center font-semibold text-secondary-900 border border-secondary-200">
+                      <td
+                        key={col.key}
+                        className={`px-3 py-2 text-center font-semibold border border-secondary-200 ${
+                          counts[col.key] === 0
+                            ? 'text-red-600'
+                            : hasEmployees
+                              ? 'text-info-600 underline underline-offset-2 hover:text-purple-600'
+                              : 'text-secondary-900'
+                        }`}
+                      >
                         {counts[col.key]}
                       </td>
                     ))}
@@ -356,7 +442,6 @@ export const InsightsPage: React.FC = () => {
   const [branchesLoading, setBranchesLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedGroup, setSelectedGroup] = useState<{ chartTitle: string; groupLabel: string; employees: ChartEmployee[] } | null>(null);
-  const [departmentShiftRows, setDepartmentShiftRows] = useState<[string, DepartmentShiftCounts][]>([]);
   const [branchOptions, setBranchOptions] = useState<string[]>([]);
   const [branchFilter, setBranchFilter] = useState('');
   const [managerBranchName, setManagerBranchName] = useState<string | null>(null);
@@ -395,6 +480,7 @@ export const InsightsPage: React.FC = () => {
       setError(null);
       try {
         const firestore = getFirestore();
+        const futureDateSelected = isFutureDate(selectedDate);
 
         // 1. Fetch employees first. When a branch is selected, ask Firestore to filter
         // so we do not read the entire company roster on every date change.
@@ -411,16 +497,29 @@ export const InsightsPage: React.FC = () => {
         // If a specific branch is selected but has no active employees on this date,
         // skip the remaining fetches and show zero results.
         if (branchFilter && employees.length === 0) {
-          setCharts([{
-            key: ALL_EMPLOYEES_KEY,
-            title: 'All Employees',
+          const emptyCharts: AttendanceChart[] = [{
+            key: 'assigned',
+            title: 'Assigned',
             data: [],
             employeesByDesignation: {},
             employeesByDepartment: {},
             departmentData: [],
+            departmentShiftRows: [],
             emptyText: 'No active employees for this date.',
-          }]);
-          setDepartmentShiftRows([]);
+          }];
+          if (!futureDateSelected) {
+            emptyCharts.push({
+              key: 'actual',
+              title: 'Actual',
+              data: [],
+              employeesByDesignation: {},
+              employeesByDepartment: {},
+              departmentData: [],
+              departmentShiftRows: [],
+              emptyText: 'No active employees for this date.',
+            });
+          }
+          setCharts(emptyCharts);
           setAttendanceLoading(false);
           return;
         }
@@ -475,7 +574,7 @@ export const InsightsPage: React.FC = () => {
           : collection(firestore, 'leaves');
 
         const [punchesSnapshot, shiftsSnapshot, leavesSnapshot] = await Promise.all([
-          getDocs(punchesQuery),
+          futureDateSelected ? Promise.resolve(null) : getDocs(punchesQuery),
           getDocs(collection(firestore, 'shifts')),
           getDocs(leavesQuery),
         ]);
@@ -498,64 +597,52 @@ export const InsightsPage: React.FC = () => {
           });
         });
 
-        const attendanceByDesignation = new Map<string, Set<string>>();
+        // Track total employees per designation and department (shared denominators
+        // for both the assigned and actual views).
         const totalEmployeesByDesignation = new Map<string, Set<string>>();
-        const attendanceByDepartment = new Map<string, Set<string>>();
         const totalEmployeesByDepartment = new Map<string, Set<string>>();
-        
-        const addEmployeeToAttendance = (employee: Employee) => {
+        employees.forEach((employee) => {
           const employeeCode = getStableEmployeeCode(employee);
           if (!employeeCode) return;
 
           const designation = employee.designation?.trim() || 'Unassigned Designation';
-          if (!attendanceByDesignation.has(designation)) attendanceByDesignation.set(designation, new Set());
-          attendanceByDesignation.get(designation)!.add(employeeCode);
-          
-          const department = employee.department?.trim() || 'Unassigned Department';
-          if (!attendanceByDepartment.has(department)) attendanceByDepartment.set(department, new Set());
-          attendanceByDepartment.get(department)!.add(employeeCode);
-        };
-        
-        // Track total employees per designation and department
-        employees.forEach((employee) => {
-          const employeeCode = getStableEmployeeCode(employee);
-          if (!employeeCode) return;
-          
-          const designation = employee.designation?.trim() || 'Unassigned Designation';
           if (!totalEmployeesByDesignation.has(designation)) totalEmployeesByDesignation.set(designation, new Set());
           totalEmployeesByDesignation.get(designation)!.add(employeeCode);
-          
+
           const department = employee.department?.trim() || 'Unassigned Department';
           if (!totalEmployeesByDepartment.has(department)) totalEmployeesByDepartment.set(department, new Set());
           totalEmployeesByDepartment.get(department)!.add(employeeCode);
         });
 
+        // Assigned view: employees with a shift assignment covering the date,
+        // excluding those on approved full-day leave or weekly off.
+        const assignedEmployeeCodes = new Set<string>();
+        let hasAnyShiftAssignments = false;
+        shifts.forEach((shift) => {
+          shift.employees?.forEach((shiftEmployee) => {
+            const employeeCode = shiftEmployee.employeeCode?.trim().toLowerCase();
+            if (!employeeCode || !branchEmployeeCodes.has(employeeCode)) return;
+            const isAssignedForDate = (!shiftEmployee.fromDate || selectedDate >= shiftEmployee.fromDate)
+              && (!shiftEmployee.toDate || selectedDate <= shiftEmployee.toDate);
+            if (!isAssignedForDate) return;
+            hasAnyShiftAssignments = true;
+
+            if (!employeeByCode.has(employeeCode)) return;
+
+            // Exclude employees on approved full-day leave or weekly off.
+            if (isOnLeaveOrWeekOff(employeeCode, selectedDate, leaves)) return;
+
+            assignedEmployeeCodes.add(employeeCode);
+          });
+        });
+
+        // Actual view: employees with at least one punch attributed to the date.
+        const actualEmployeeCodes = new Set<string>();
         const firstPunchByEmployee = new Map<string, Date>();
         const anyPunchByEmployee = new Map<string, Date>();
 
-        let hasAnyShiftAssignments = false;
-
-        if (isFutureDate(selectedDate)) {
-          shifts.forEach((shift) => {
-            shift.employees?.forEach((shiftEmployee) => {
-              const employeeCode = shiftEmployee.employeeCode?.trim().toLowerCase();
-              if (!employeeCode || !branchEmployeeCodes.has(employeeCode)) return;
-              const isAssignedForDate = (!shiftEmployee.fromDate || selectedDate >= shiftEmployee.fromDate)
-                && (!shiftEmployee.toDate || selectedDate <= shiftEmployee.toDate);
-              if (!isAssignedForDate) return;
-              hasAnyShiftAssignments = true;
-
-              const employee = employeeByCode.get(employeeCode);
-              if (!employee) return;
-
-              // Exclude employees on approved full-day leave or weekly off.
-              if (isOnLeaveOrWeekOff(employeeCode, selectedDate, leaves)) return;
-
-              addEmployeeToAttendance(employee);
-            });
-          });
-        } else {
-          punchesSnapshot.docs.forEach((punchDocument) => {
+        if (!futureDateSelected) {
+          punchesSnapshot?.docs.forEach((punchDocument) => {
             const punch = punchDocument.data() as RawPunch;
             const employeeCode = punch.userId?.trim().toLowerCase();
             if (!employeeCode || !branchEmployeeCodes.has(employeeCode)) return;
@@ -569,8 +656,7 @@ export const InsightsPage: React.FC = () => {
             const attendanceDate = getAttendanceDate(punch, shifts);
             if (attendanceDate !== selectedDate) return;
 
-            const employee = employeeByCode.get(employeeCode);
-            if (employee) addEmployeeToAttendance(employee);
+            if (employeeByCode.has(employeeCode)) actualEmployeeCodes.add(employeeCode);
 
             if (punch.direction !== 'out') {
               const existing = firstPunchByEmployee.get(employeeCode);
@@ -581,135 +667,197 @@ export const InsightsPage: React.FC = () => {
           });
         }
 
+        const groupByDesignationAndDepartment = (codes: Set<string>) => {
+          const byDesignation = new Map<string, Set<string>>();
+          const byDepartment = new Map<string, Set<string>>();
+          codes.forEach((employeeCode) => {
+            const employee = employeeByCode.get(employeeCode);
+            if (!employee) return;
+
+            const designation = employee.designation?.trim() || 'Unassigned Designation';
+            if (!byDesignation.has(designation)) byDesignation.set(designation, new Set());
+            byDesignation.get(designation)!.add(employeeCode);
+
+            const department = employee.department?.trim() || 'Unassigned Department';
+            if (!byDepartment.has(department)) byDepartment.set(department, new Set());
+            byDepartment.get(department)!.add(employeeCode);
+          });
+          return { byDesignation, byDepartment };
+        };
+
+        const assignedGroups = groupByDesignationAndDepartment(assignedEmployeeCodes);
+        const actualGroups = groupByDesignationAndDepartment(actualEmployeeCodes);
+
+        // Share color assignments across both views so a designation/department
+        // keeps the same color in the assigned and actual charts.
         const designationColors = new Map(
-          Array.from(attendanceByDesignation.keys())
+          Array.from(new Set([...assignedGroups.byDesignation.keys(), ...actualGroups.byDesignation.keys()]))
             .sort()
             .map((designation, index) => [designation, CHART_COLORS[index % CHART_COLORS.length]]),
         );
         const departmentColors = new Map(
-          Array.from(attendanceByDepartment.keys())
+          Array.from(new Set([...assignedGroups.byDepartment.keys(), ...actualGroups.byDepartment.keys()]))
             .sort()
             .map((department, index) => [department, CHART_COLORS[index % CHART_COLORS.length]]),
         );
 
-        const getShiftBuckets = (employeeCode: string): (keyof DepartmentShiftCounts)[] => {
+        const getAssignedShiftBuckets = (employeeCode: string): (keyof DepartmentShiftCounts)[] => {
           const assignedTimes = shiftTimesByEmployee.get(employeeCode);
-          if (assignedTimes && assignedTimes.length > 0) {
-            const buckets = [...new Set(assignedTimes.flatMap((time) => categorizeShiftTime(time)))];
-            if (buckets.length) return buckets;
-          }
-          const punch = firstPunchByEmployee.get(employeeCode) ?? anyPunchByEmployee.get(employeeCode);
+          if (!assignedTimes || assignedTimes.length === 0) return [];
+          return [...new Set(assignedTimes.flatMap((time) => categorizeShiftTime(time)))];
+        };
+
+        const getPunch = (employeeCode: string): Date | undefined =>
+          firstPunchByEmployee.get(employeeCode) ?? anyPunchByEmployee.get(employeeCode);
+
+        const getActualShiftBuckets = (employeeCode: string): (keyof DepartmentShiftCounts)[] => {
+          const punch = getPunch(employeeCode);
           const bucket = punch ? getShiftBucketFromPunch(punch) : null;
           return bucket ? [bucket] : [];
         };
-        
-        const designationData = Array.from(attendanceByDesignation.entries())
-          .map(([label, employeesPresent]) => ({
-            label,
-            value: employeesPresent.size,
-            total: totalEmployeesByDesignation.get(label)?.size || employeesPresent.size,
-            color: designationColors.get(label) || CHART_COLORS[0],
-          }))
-          .sort((first, second) => second.value - first.value);
-          
-        const departmentChartData = Array.from(attendanceByDepartment.entries())
-          .map(([label, employeesPresent]) => ({
-            label,
-            value: employeesPresent.size,
-            total: totalEmployeesByDepartment.get(label)?.size || employeesPresent.size,
-            color: departmentColors.get(label) || CHART_COLORS[0],
-          }))
-          .sort((first, second) => second.value - first.value);
-        
-        const employeesByDesignation = Object.fromEntries(
-          Array.from(attendanceByDesignation.entries()).map(([designation, employeeCodes]) => [
-            designation,
-            Array.from(employeeCodes).map((employeeCode) => {
-              const employee = employeeByCode.get(employeeCode);
-              const assignedTimes = shiftTimesByEmployee.get(employeeCode);
-              const punch = firstPunchByEmployee.get(employeeCode) ?? anyPunchByEmployee.get(employeeCode);
-              const shiftTime = assignedTimes && assignedTimes.length > 0
-                ? assignedTimes.join(' · ')
-                : punch
-                  ? `${String(punch.getUTCHours()).padStart(2, '0')}:${String(punch.getUTCMinutes()).padStart(2, '0')} (punch)`
-                  : 'No shift assigned';
 
-              return {
-                name: employee?.employeeName || employeeCode,
-                employeeCode: employee?.employeeCode || employeeCode,
-                subDesignation: employee?.subDesignation || '—',
-                shiftTime,
-                shiftBuckets: getShiftBuckets(employeeCode),
-              };
-            }).sort((first, second) => first.name.localeCompare(second.name)),
-          ]),
-        );
+        const formatPunchTime = (punch: Date): string =>
+          `${String(punch.getUTCHours()).padStart(2, '0')}:${String(punch.getUTCMinutes()).padStart(2, '0')} (punch)`;
 
-        const employeesByDepartment = Object.fromEntries(
-          Array.from(attendanceByDepartment.entries()).map(([department, employeeCodes]) => [
-            department,
-            Array.from(employeeCodes).map((employeeCode) => {
-              const employee = employeeByCode.get(employeeCode);
-              const assignedTimes = shiftTimesByEmployee.get(employeeCode);
-              const punch = firstPunchByEmployee.get(employeeCode) ?? anyPunchByEmployee.get(employeeCode);
-              const shiftTime = assignedTimes && assignedTimes.length > 0
-                ? assignedTimes.join(' · ')
-                : punch
-                  ? `${String(punch.getUTCHours()).padStart(2, '0')}:${String(punch.getUTCMinutes()).padStart(2, '0')} (punch)`
-                  : 'No shift assigned';
+        const makeChartEmployee = (
+          employeeCode: string,
+          getShiftBuckets: (employeeCode: string) => (keyof DepartmentShiftCounts)[],
+          getShiftTime: (employeeCode: string) => string,
+        ): ChartEmployee => {
+          const employee = employeeByCode.get(employeeCode);
+          return {
+            name: employee?.employeeName || employeeCode,
+            employeeCode: employee?.employeeCode || employeeCode,
+            subDesignation: employee?.subDesignation || '—',
+            shiftTime: getShiftTime(employeeCode),
+            shiftBuckets: getShiftBuckets(employeeCode),
+          };
+        };
 
-              return {
-                name: employee?.employeeName || employeeCode,
-                employeeCode: employee?.employeeCode || employeeCode,
-                subDesignation: employee?.subDesignation || '—',
-                shiftTime,
-                shiftBuckets: getShiftBuckets(employeeCode),
-              };
-            }).sort((first, second) => first.name.localeCompare(second.name)),
-          ]),
-        );
-        const emptyText = !hasActiveEmployees
-          ? 'No active employees for this date.'
-          : isFutureDate(selectedDate)
-            ? hasAnyShiftAssignments
-              ? 'No employees scheduled to work on this date.'
-              : 'No shifts assigned for this date.'
-            : 'No data. No punches yet for this date.';
-        
-        setCharts([{
-          key: ALL_EMPLOYEES_KEY,
-          title: 'All Employees',
-          data: designationData,
-          employeesByDesignation,
-          employeesByDepartment,
-          departmentData: departmentChartData,
-          emptyText,
-        }]);
+        const byEmployeeName = (first: ChartEmployee, second: ChartEmployee) => first.name.localeCompare(second.name);
 
-        const departmentShiftMap = new Map<string, DepartmentShiftCounts>();
-        totalEmployeesByDepartment.forEach((_, department) => {
-          departmentShiftMap.set(department, { morning: 0, mid: 0, night: 0 });
-        });
-        attendanceByDepartment.forEach((codes, department) => {
-          const counts = departmentShiftMap.get(department) ?? { morning: 0, mid: 0, night: 0 };
-          codes.forEach((code) => {
-            getShiftBuckets(code).forEach((bucket) => counts[bucket]++);
+        const buildView = (
+          groups: { byDesignation: Map<string, Set<string>>; byDepartment: Map<string, Set<string>> },
+          getShiftBuckets: (employeeCode: string) => (keyof DepartmentShiftCounts)[],
+          getShiftTime: (employeeCode: string) => string,
+        ) => {
+          const toChartEmployee = (employeeCode: string): ChartEmployee =>
+            makeChartEmployee(employeeCode, getShiftBuckets, getShiftTime);
+
+          const designationData = Array.from(groups.byDesignation.entries())
+            .map(([label, employeesPresent]) => ({
+              label,
+              value: employeesPresent.size,
+              total: totalEmployeesByDesignation.get(label)?.size || employeesPresent.size,
+              color: designationColors.get(label) || CHART_COLORS[0],
+            }))
+            .sort((first, second) => second.value - first.value);
+
+          const departmentData = Array.from(groups.byDepartment.entries())
+            .map(([label, employeesPresent]) => ({
+              label,
+              value: employeesPresent.size,
+              total: totalEmployeesByDepartment.get(label)?.size || employeesPresent.size,
+              color: departmentColors.get(label) || CHART_COLORS[0],
+            }))
+            .sort((first, second) => second.value - first.value);
+
+          const employeesByDesignation = Object.fromEntries(
+            Array.from(groups.byDesignation.entries()).map(([designation, employeeCodes]) => [
+              designation,
+              Array.from(employeeCodes).map(toChartEmployee).sort((first, second) => first.name.localeCompare(second.name)),
+            ]),
+          );
+
+          const employeesByDepartment = Object.fromEntries(
+            Array.from(groups.byDepartment.entries()).map(([department, employeeCodes]) => [
+              department,
+              Array.from(employeeCodes).map(toChartEmployee).sort((first, second) => first.name.localeCompare(second.name)),
+            ]),
+          );
+
+          const departmentShiftMap = new Map<string, DepartmentShiftCounts>();
+          totalEmployeesByDepartment.forEach((_, department) => {
+            departmentShiftMap.set(department, { morning: 0, mid: 0, night: 0 });
           });
-          departmentShiftMap.set(department, counts);
-        });
+          groups.byDepartment.forEach((codes, department) => {
+            const counts = departmentShiftMap.get(department) ?? { morning: 0, mid: 0, night: 0 };
+            codes.forEach((code) => {
+              getShiftBuckets(code).forEach((bucket) => counts[bucket]++);
+            });
+            departmentShiftMap.set(department, counts);
+          });
 
-        const sortedDepartmentShiftRows = Array.from(departmentShiftMap.entries()).sort(([deptA, countsA], [deptB, countsB]) => {
-          const totalA = countsA.morning + countsA.mid + countsA.night;
-          const totalB = countsB.morning + countsB.mid + countsB.night;
-          if (totalB !== totalA) return totalB - totalA;
-          return deptA.localeCompare(deptB);
-        });
-        setDepartmentShiftRows(sortedDepartmentShiftRows);
+          const departmentShiftRows = Array.from(departmentShiftMap.entries()).sort(([deptA, countsA], [deptB, countsB]) => {
+            const totalA = countsA.morning + countsA.mid + countsA.night;
+            const totalB = countsB.morning + countsB.mid + countsB.night;
+            if (totalB !== totalA) return totalB - totalA;
+            return deptA.localeCompare(deptB);
+          });
+
+          return { designationData, departmentData, employeesByDesignation, employeesByDepartment, departmentShiftRows };
+        };
+
+        const getAssignedShiftTime = (code: string) => shiftTimesByEmployee.get(code)?.join(' · ') || 'No shift assigned';
+        const assignedView = buildView(assignedGroups, getAssignedShiftBuckets, getAssignedShiftTime);
+
+        const assignedEmptyText = !hasActiveEmployees
+          ? 'No active employees for this date.'
+          : hasAnyShiftAssignments
+            ? 'No employees scheduled to work on this date.'
+            : 'No shifts assigned for this date.';
+
+        const nextCharts: AttendanceChart[] = [{
+          key: 'assigned',
+          title: 'Assigned',
+          data: assignedView.designationData,
+          employeesByDesignation: assignedView.employeesByDesignation,
+          employeesByDepartment: assignedView.employeesByDepartment,
+          departmentData: assignedView.departmentData,
+          departmentShiftRows: assignedView.departmentShiftRows,
+          emptyText: assignedEmptyText,
+        }];
+
+        if (!futureDateSelected) {
+          const actualView = buildView(
+            actualGroups,
+            getActualShiftBuckets,
+            (code) => {
+              const punch = getPunch(code);
+              return punch ? formatPunchTime(punch) : 'No punch';
+            },
+          );
+          const presentAssignedCodes = Array.from(assignedEmployeeCodes)
+            .filter((code) => actualEmployeeCodes.has(code));
+          const toAssignedEmployee = (code: string) => makeChartEmployee(code, getAssignedShiftBuckets, getAssignedShiftTime);
+          const assignedPresentEmployees = presentAssignedCodes.map(toAssignedEmployee).sort(byEmployeeName);
+          const assignedAbsentEmployees = Array.from(assignedEmployeeCodes)
+            .filter((code) => !actualEmployeeCodes.has(code))
+            .map(toAssignedEmployee)
+            .sort(byEmployeeName);
+          nextCharts.push({
+            key: 'actual',
+            title: 'Actual',
+            data: actualView.designationData,
+            assignedPresentCount: presentAssignedCodes.length,
+            assignedTotalCount: assignedEmployeeCodes.size,
+            assignedPresentEmployees,
+            assignedAbsentEmployees,
+            employeesByDesignation: actualView.employeesByDesignation,
+            employeesByDepartment: actualView.employeesByDepartment,
+            departmentData: actualView.departmentData,
+            departmentShiftRows: actualView.departmentShiftRows,
+            emptyText: !hasActiveEmployees
+              ? 'No active employees for this date.'
+              : 'No data. No punches yet for this date.',
+          });
+        }
+
+        setCharts(nextCharts.map((chart) => ({ ...chart, totalActiveEmployees: employees.length })));
       } catch (error) {
         console.error('Error fetching attendance insights:', error);
         setError('Failed to load attendance insights. Please try again.');
         setCharts([]);
-        setDepartmentShiftRows([]);
       } finally {
         setAttendanceLoading(false);
       }
@@ -813,19 +961,66 @@ export const InsightsPage: React.FC = () => {
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-              {charts.map((chart) => (
-                <div key={chart.key} className="xl:col-span-2 flex flex-col gap-4">
+            <div className="flex flex-col gap-4">
+              <div className={`grid gap-4 ${charts.length > 1 ? 'lg:grid-cols-2' : ''}`}>
+                {charts.map((chart) => (
                   <PieChart
+                    key={chart.key}
                     title={chart.title}
                     data={chart.data}
                     emptyText={chart.emptyText}
-                    onLabelClick={(designation) => handleDesignationClick(chart, designation)}
-                    departmentData={chart.departmentData}
-                    onDepartmentLabelClick={(department) => handleDepartmentClick(chart, department)}
+                    overallTotalEmployees={chart.totalActiveEmployees}
+                    totalEmployeesLabel={
+                      chart.key === 'assigned'
+                        ? 'total employees are assigned'
+                        : chart.key === 'actual'
+                          ? 'total employees are present'
+                          : undefined
+                    }
+                    totalLabel={chart.key === 'assigned' ? 'Assigned' : undefined}
+                    percentageLabel={chart.key === 'assigned' ? 'of total employees assigned' : undefined}
+                    totalsLine={renderTotalsSummary(chart, setSelectedGroup)}
+                    summaryLine={renderAssignedPresenceSummary(chart, setSelectedGroup)}
+                    centerValueClassName={chartCenterClass(chart)}
+                    titleUppercase
+                    showDetails={false}
+                    className="min-w-0"
                   />
-                  <DepartmentShiftTable rows={departmentShiftRows} employeesByDepartment={chart.employeesByDepartment ?? {}} />
-                </div>
+                ))}
+              </div>
+              <div className={`grid gap-4 ${charts.length > 1 ? 'lg:grid-cols-2' : ''}`}>
+                {charts.map((chart) => (
+                  <div key={chart.key} className="card p-5 bg-white border border-secondary-200 min-w-0">
+                    <ChartBreakdown
+                      title={`By Designation (${chart.title})`}
+                      data={chart.data}
+                      emptyText={chart.emptyText}
+                      onLabelClick={(designation) => handleDesignationClick(chart, designation)}
+                      showPercentage={false}
+                    />
+                  </div>
+                ))}
+              </div>
+              <div className={`grid gap-4 ${charts.length > 1 ? 'lg:grid-cols-2' : ''}`}>
+                {charts.map((chart) => (
+                  <div key={chart.key} className="card p-5 bg-white border border-secondary-200 min-w-0">
+                    <ChartBreakdown
+                      title={`By Department (${chart.title})`}
+                      data={chart.departmentData ?? []}
+                      emptyText={chart.emptyText}
+                      onLabelClick={(department) => handleDepartmentClick(chart, department)}
+                      showPercentage={false}
+                    />
+                  </div>
+                ))}
+              </div>
+              {charts.map((chart) => (
+                <DepartmentShiftTable
+                  key={chart.key}
+                  rows={chart.departmentShiftRows ?? []}
+                  employeesByDepartment={chart.employeesByDepartment ?? {}}
+                  title={`Department-wise Shift Availability (${chart.title})`}
+                />
               ))}
             </div>
           )}
@@ -838,7 +1033,6 @@ export const InsightsPage: React.FC = () => {
             <div className="flex items-start justify-between border-b border-secondary-200 p-5">
               <div>
                 <h2 className="text-lg font-semibold text-secondary-900">{selectedGroup.groupLabel}</h2>
-                <p className="text-sm text-secondary-500">{selectedGroup.chartTitle}</p>
               </div>
               <button
                 onClick={() => setSelectedGroup(null)}
@@ -855,8 +1049,12 @@ export const InsightsPage: React.FC = () => {
                     <p className="font-medium text-black">{employee.name}</p>
                     <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-sm text-secondary-500">
                       <span className="text-indigo-700">{employee.employeeCode}</span>
-                      <span className="text-indigo-700">{selectedGroup.groupLabel} ({employee.subDesignation})</span>
-                      <span className="text-green-700">Shift: {employee.shiftTime}</span>
+                      {employee.subDesignation !== '—' && (
+                        <span className="text-indigo-700">{employee.subDesignation}</span>
+                      )}
+                      {employee.shiftTime && !employee.shiftTime.includes('(punch)') && employee.shiftTime !== 'No shift assigned' && (
+                        <span className="text-green-700">Shift: {employee.shiftTime}</span>
+                      )}
                     </div>
                   </div>
                 ))}

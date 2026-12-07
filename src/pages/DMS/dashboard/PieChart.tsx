@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 
 interface PieChartData {
   label: string;
@@ -17,7 +17,54 @@ interface PieChartProps {
   className?: string;
   overallTotal?: number;
   overallTotalEmployees?: number;
+  showDetails?: boolean;
+  totalLabel?: string;
+  percentageLabel?: string;
+  totalEmployeesLabel?: string;
+  totalsLine?: React.ReactNode;
+  summaryLine?: React.ReactNode;
+  centerValueClassName?: string;
+  titleUppercase?: boolean;
 }
+
+export const ChartBreakdown: React.FC<{
+  title: string;
+  data: PieChartData[];
+  onLabelClick?: (label: string) => void;
+  emptyText?: string;
+  showPercentage?: boolean;
+}> = ({ title, data, onLabelClick, emptyText = 'No data available', showPercentage = true }) => {
+  const total = data.reduce((sum, item) => sum + item.value, 0);
+
+  return (
+    <div className="min-w-0">
+      <h4 className="text-sm font-semibold text-secondary-900 mb-2">{title}</h4>
+      {data.length === 0 ? (
+        <p className="py-4 text-sm text-secondary-500">{emptyText}</p>
+      ) : (
+        <ul className="space-y-2">
+          {data.map((item, index) => (
+            <li key={index} className="flex items-center justify-between gap-3 text-sm">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: item.color }} />
+                {onLabelClick ? (
+                  <button type="button" onClick={() => onLabelClick(item.label)} className="text-left text-secondary-700 hover:text-primary-600 hover:underline break-words min-w-0">
+                    {item.label}
+                  </button>
+                ) : (
+                  <span className="text-secondary-700 break-words min-w-0">{item.label}</span>
+                )}
+              </div>
+              <span className={`shrink-0 font-medium ${item.total && (item.value / item.total) <= 0.5 ? 'text-red-600' : 'text-secondary-900'}`}>
+                {item.total ? `${item.value}/${item.total}` : item.value}{showPercentage ? ` (${item.total ? Math.round((item.value / item.total) * 100) : (total > 0 ? Math.round((item.value / total) * 100) : 0)}%)` : ''}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+};
 
 export const PieChart: React.FC<PieChartProps> = ({
   title,
@@ -29,14 +76,22 @@ export const PieChart: React.FC<PieChartProps> = ({
   className,
   overallTotal,
   overallTotalEmployees,
+  showDetails = true,
+  totalLabel = 'Total',
+  percentageLabel = 'of total employees present',
+  totalEmployeesLabel = 'total employees',
+  totalsLine,
+  summaryLine,
+  centerValueClassName,
+  titleUppercase = false,
 }) => {
+  const [sliceTooltip, setSliceTooltip] = useState<{ text: string; x: number; y: number } | null>(null);
+  const [hoveredSliceIndex, setHoveredSliceIndex] = useState<number | null>(null);
   const total = useMemo(() => data.reduce((sum, item) => sum + item.value, 0), [data]);
   const totalEmployees = useMemo(() => data.reduce((sum, item) => sum + (item.total || item.value), 0), [data]);
   const displayTotal = overallTotal ?? total;
   const displayTotalEmployees = overallTotalEmployees ?? totalEmployees;
   const overallPercentage = useMemo(() => displayTotalEmployees > 0 ? Math.round((displayTotal / displayTotalEmployees) * 100) : 0, [displayTotal, displayTotalEmployees]);
-
-  const departmentTotal = useMemo(() => departmentData?.reduce((sum, item) => sum + item.value, 0) ?? 0, [departmentData]);
 
   const slices = useMemo(() => {
     if (total === 0) return [];
@@ -68,18 +123,26 @@ export const PieChart: React.FC<PieChartProps> = ({
         'Z',
       ].join(' ');
 
-      return { ...item, path, percentage: total > 0 ? Math.round((item.value / total) * 100) : 0 };
+      const midRadians = (((startAngle + endAngle) / 2) * Math.PI) / 180;
+
+      return {
+        ...item,
+        path,
+        percentage: total > 0 ? Math.round((item.value / total) * 100) : 0,
+        hoverX: Math.cos(midRadians) * 6,
+        hoverY: Math.sin(midRadians) * 6,
+      };
     });
   }, [data, total]);
 
   return (
     <div className={`card p-5 bg-white border border-secondary-200 ${className || ''}`}>
-      <h3 className="text-lg font-semibold text-secondary-900 mb-4">{title}</h3>
+      <h3 className={`text-lg font-semibold text-secondary-900 mb-4 ${titleUppercase ? 'uppercase' : ''}`}>{title}</h3>
 
       {total === 0 ? (
         <div className="text-center py-8 text-secondary-500">{emptyText}</div>
       ) : (
-        <div className="flex flex-col sm:flex-row items-center gap-6">
+        <div className={`flex flex-col sm:flex-row items-center gap-6 ${showDetails ? '' : 'justify-center'}`}>
           <div className="flex flex-col items-center gap-2">
             <svg viewBox="0 0 200 200" className="w-48 h-48 flex-shrink-0">
               {slices.map((slice, index) => (
@@ -92,6 +155,16 @@ export const PieChart: React.FC<PieChartProps> = ({
                     fill={slice.color}
                     stroke="white"
                     strokeWidth="2"
+                    className="transition-all duration-200"
+                    style={{
+                      transform: hoveredSliceIndex === index ? 'scale(1.04)' : undefined,
+                      transformBox: 'fill-box',
+                      transformOrigin: 'center',
+                      filter: hoveredSliceIndex === index ? 'brightness(1.08)' : undefined,
+                    }}
+                    onMouseEnter={() => setHoveredSliceIndex(index)}
+                    onMouseMove={(event) => setSliceTooltip({ text: `${slice.label}: ${slice.value}`, x: event.clientX, y: event.clientY })}
+                    onMouseLeave={() => { setSliceTooltip(null); setHoveredSliceIndex(null); }}
                   />
                 ) : (
                   <path
@@ -100,6 +173,14 @@ export const PieChart: React.FC<PieChartProps> = ({
                     fill={slice.color}
                     stroke="white"
                     strokeWidth="2"
+                    className="transition-all duration-200"
+                    style={{
+                      transform: hoveredSliceIndex === index ? `translate(${slice.hoverX}px, ${slice.hoverY}px)` : undefined,
+                      filter: hoveredSliceIndex === index ? 'brightness(1.08)' : undefined,
+                    }}
+                    onMouseEnter={() => setHoveredSliceIndex(index)}
+                    onMouseMove={(event) => setSliceTooltip({ text: `${slice.label}: ${slice.value}`, x: event.clientX, y: event.clientY })}
+                    onMouseLeave={() => { setSliceTooltip(null); setHoveredSliceIndex(null); }}
                   />
                 )
               ))}
@@ -110,87 +191,58 @@ export const PieChart: React.FC<PieChartProps> = ({
                 textAnchor="middle"
                 className="text-sm fill-secondary-600 font-medium"
               >
-                Total
+                {totalLabel}
               </text>
               <text
                 x="100"
                 y="115"
                 textAnchor="middle"
-                className={`text-lg font-bold ${overallPercentage <= 50 ? 'fill-red-600' : 'fill-secondary-900'}`}
+                className={`text-lg font-bold ${centerValueClassName ?? (overallPercentage <= 50 ? 'fill-red-600' : 'fill-secondary-900')}`}
               >
                 {displayTotal}
               </text>
             </svg>
-            <div className="text-center">
-              <span className="text-sm text-secondary-600">out of </span>
-              <span className={`text-sm font-semibold ${overallPercentage <= 50 ? 'text-red-600' : 'text-secondary-900'}`}>
-                {displayTotalEmployees}
-              </span>
-              <span className="text-sm text-secondary-600"> total employees</span>
-            </div>
-            <div className="text-center">
-              <span className={`text-sm font-semibold ${overallPercentage <= 50 ? 'text-red-600' : 'text-secondary-900'}`}>
-                {overallPercentage}%
-              </span>
-              <span className="text-sm text-secondary-600"> of total employees present</span>
-            </div>
+            {totalsLine !== undefined ? totalsLine : (
+              <div className="text-center">
+                <span className={`text-sm font-semibold ${overallPercentage <= 50 ? 'text-red-600' : 'text-secondary-900'}`}>
+                  {displayTotal}
+                </span>
+                <span className="text-sm text-secondary-600"> out of </span>
+                <span className={`text-sm font-semibold ${overallPercentage <= 50 ? 'text-red-600' : 'text-secondary-900'}`}>
+                  {displayTotalEmployees}
+                </span>
+                <span className="text-sm text-secondary-600"> {totalEmployeesLabel}</span>
+              </div>
+            )}
+            {summaryLine !== undefined ? summaryLine : (
+              <div className="text-center">
+                <span className={`text-sm font-semibold ${overallPercentage <= 50 ? 'text-red-600' : 'text-secondary-900'}`}>
+                  {overallPercentage}%
+                </span>
+                <span className="text-sm text-secondary-600"> {percentageLabel}</span>
+              </div>
+            )}
           </div>
 
-          <div className="flex-1 w-full">
-            <div className="grid grid-cols-2 gap-20">
-              <div>
-                <h4 className="text-sm font-semibold text-secondary-900 mb-2">By Designation</h4>
-                <ul className="space-y-2">
-                  {data.map((item, index) => (
-                    <li key={index} className="flex items-center justify-between text-sm">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className="w-3 h-3 rounded-full flex-shrink-0"
-                          style={{ backgroundColor: item.color }}
-                        />
-                        <span
-                          onClick={() => onLabelClick?.(item.label)}
-                          className={`text-secondary-700 ${onLabelClick ? 'cursor-pointer hover:text-primary-600 hover:underline' : ''}`}
-                        >
-                          {item.label}
-                        </span>
-                      </div>
-                      <span className={`font-medium ${item.total && (item.value / item.total) <= 0.5 ? 'text-red-600' : 'text-secondary-900'}`}>
-                        {item.total ? `${item.value}/${item.total}` : item.value} ({item.total ? Math.round((item.value / item.total) * 100) : (total > 0 ? Math.round((item.value / total) * 100) : 0)}%)
-                      </span>
-                    </li>
-                  ))}
-                </ul>
+          {showDetails && (
+            <div className="flex-1 w-full">
+              <div className="grid grid-cols-2 gap-20">
+                <ChartBreakdown title="By Designation" data={data} onLabelClick={onLabelClick} />
+                {departmentData && departmentData.length > 0 && (
+                  <ChartBreakdown title="By Department" data={departmentData} onLabelClick={onDepartmentLabelClick} />
+                )}
               </div>
-              
-              {departmentData && departmentData.length > 0 && (
-                <div>
-                  <h4 className="text-sm font-semibold text-secondary-900 mb-2">By Department</h4>
-                  <ul className="space-y-2">
-                    {departmentData.map((item, index) => (
-                      <li key={index} className="flex items-center justify-between text-sm">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className="w-3 h-3 rounded-full flex-shrink-0"
-                            style={{ backgroundColor: item.color }}
-                          />
-                          <span
-                            onClick={() => onDepartmentLabelClick?.(item.label)}
-                            className={`text-secondary-700 ${onDepartmentLabelClick ? 'cursor-pointer hover:text-primary-600 hover:underline' : ''}`}
-                          >
-                            {item.label}
-                          </span>
-                        </div>
-                        <span className={`font-medium ${item.total && (item.value / item.total) <= 0.5 ? 'text-red-600' : 'text-secondary-900'}`}>
-                          {item.total ? `${item.value}/${item.total}` : item.value} ({item.total ? Math.round((item.value / item.total) * 100) : (departmentTotal > 0 ? Math.round((item.value / departmentTotal) * 100) : 0)}%)
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
             </div>
-          </div>
+          )}
+        </div>
+      )}
+
+      {sliceTooltip && (
+        <div
+          className="fixed z-50 pointer-events-none rounded-md bg-secondary-900 px-2 py-1 text-xs font-medium text-white shadow-lg"
+          style={{ left: sliceTooltip.x + 12, top: sliceTooltip.y + 12 }}
+        >
+          {sliceTooltip.text}
         </div>
       )}
     </div>
