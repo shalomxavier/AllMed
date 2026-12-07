@@ -10,6 +10,7 @@ export const webhook = functions.https.onRequest(webhookApp);
 
 // WhatsApp send message
 export { sendWhatsAppMessage } from './whatsapp';
+export { resyncAttendanceCheckpoints } from './attendanceResync';
 
 // Conversation & message queries
 export { getConversations, getMessages } from './conversations';

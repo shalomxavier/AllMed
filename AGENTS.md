@@ -26,6 +26,22 @@ Attendance semantics (shared helpers in `src/utils/shiftAttendance.ts`):
 - Change-shift-for-a-date resolves ambiguity via `sourceShiftId` (the
   EmployeesPage modal asks which assignment to change when >1 covers the day).
 
+## Scheduled attendance checkpoint resync
+
+- `resyncAttendanceCheckpoints` rewinds both biometric `syncState` checkpoints by
+  3,888,000 seconds at 07:00 Asia/Kolkata daily. It does not run the biometric sync.
+- `scheduledFunctionState/attendanceResync` is the transactional daily high-water
+  mark; preserve it to prevent repeated subtraction. Older dates are skipped.
+- Unit verification: `npm --prefix functions run test:attendance-resync`.
+- Real transaction verification (after building functions):
+  `firebase emulators:exec --only firestore --project demo-allmed-attendance-resync "node --test functions/scripts/attendanceResync.emulator.test.js"`.
+  Tests use isolated randomized demo projects and require a local emulator and
+  Java 21. Compare against persisted timestamps: Firestore truncates stored
+  nanoseconds to microsecond precision.
+- Build before targeted deployment: `npm --prefix functions run build`, then
+  `firebase deploy --only functions:resyncAttendanceCheckpoints --project allmed-hrms`.
+  Do not manually trigger the production job just to test deployment.
+
 ## Known security debt (tracked, pre-existing — not rollout blockers)
 
 1. **`whatsapp_conversations` / `whatsapp_messages` rules are permissive** —
