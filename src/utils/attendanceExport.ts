@@ -1109,11 +1109,12 @@ export const exportDailyAttendanceRecords = async (fromDate: string, exportToDat
   }
 };
 
-export type AttendanceRegisterCellKind = 'present' | 'absent' | 'offTaken' | 'offWorked' | 'empty';
+export type AttendanceRegisterCellKind = 'present' | 'absent' | 'offTaken' | 'offWorked' | 'single' | 'empty';
 
 export interface AttendanceRegisterCell {
   label: string;
   kind: AttendanceRegisterCellKind;
+  isOff?: boolean;
 }
 
 export interface AttendanceRegisterEmployee {
@@ -1267,8 +1268,8 @@ export const getAttendanceRegisterData = async (fromDate: string, exportToDate: 
         return d ? d.toISOString().split('T')[0] === dateStr : false;
       });
 
-      // Any assigned off/leave type: yellow when taken (no punches), green
-      // when the employee worked on the off day anyway.
+      // Any assigned off/leave type shows yellow; a "/P" suffix marks days the
+      // employee punched on their off day.
       const offLabel = leave
         ? leave.duration === 'half_day'
           ? `${leave.code} / ${leave.halfDayPeriod === 'first_half' ? 'HD-1' : 'HD-2'}`
@@ -1277,7 +1278,7 @@ export const getAttendanceRegisterData = async (fromDate: string, exportToDate: 
 
       if (dayPunches.length === 0) {
         if (offLabel) {
-          return { label: leave!.duration === 'half_day' ? `${offLabel} / A` : offLabel, kind: 'offTaken' };
+          return { label: leave!.duration === 'half_day' ? `${offLabel} / A` : offLabel, kind: 'offTaken', isOff: true };
         }
         return dayShifts.length > 0
           ? { label: 'A', kind: 'absent' }
@@ -1286,6 +1287,7 @@ export const getAttendanceRegisterData = async (fromDate: string, exportToDate: 
 
       // For night shifts, claim next-day OUT punches so they are not also
       // counted as presence on the following day (same rule as the monthly report).
+      let punchCount = dayPunches.length;
       const nightShifts = dayShifts.filter(isNightTiming);
       if (nightShifts.length > 0) {
         const nextDay = new Date(dateStr + 'T00:00:00Z');
@@ -1296,12 +1298,20 @@ export const getAttendanceRegisterData = async (fromDate: string, exportToDate: 
           if (claimedPunchIds.has(p.id) || p.direction !== 'out') return;
           const d = toDate(p.logDate);
           if (!d || d.toISOString().split('T')[0] !== nextDateStr) return;
-          if (d.getUTCHours() * 60 + d.getUTCMinutes() <= cutoffMin) claimedPunchIds.add(p.id);
+          if (d.getUTCHours() * 60 + d.getUTCMinutes() <= cutoffMin) {
+            claimedPunchIds.add(p.id);
+            punchCount++;
+          }
         });
       }
 
+      // A lone unpaired punch usually means a missed IN or OUT.
+      if (punchCount === 1) {
+        return { label: offLabel ? `${offLabel} / P` : 'P', kind: 'single', isOff: Boolean(offLabel) };
+      }
+
       return offLabel
-        ? { label: offLabel, kind: 'offWorked' }
+        ? { label: `${offLabel} / P`, kind: 'offWorked', isOff: true }
         : { label: 'P', kind: 'present' };
     });
 
@@ -1310,9 +1320,9 @@ export const getAttendanceRegisterData = async (fromDate: string, exportToDate: 
     let offsTaken = 0;
     let absentDays = 0;
     cells.forEach((cell) => {
-      if (cell.kind === 'present' || cell.kind === 'offWorked') presentDays++;
+      if (cell.kind === 'present' || cell.kind === 'offWorked' || cell.kind === 'single') presentDays++;
       if (cell.kind === 'absent') absentDays++;
-      if (cell.kind === 'offTaken' || cell.kind === 'offWorked') offsAssigned++;
+      if (cell.isOff) offsAssigned++;
       if (cell.kind === 'offTaken') offsTaken++;
     });
 
@@ -1366,7 +1376,8 @@ const writeAttendanceRegisterSheet = (
     present: { font: { size: 10, color: { argb: 'FF333333' } } },
     absent: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDC3545' } }, font: { bold: true, size: 10, color: { argb: 'FFFFFFFF' } } },
     offTaken: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } }, font: { bold: true, size: 10, color: { argb: 'FF333333' } } },
-    offWorked: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF28A745' } }, font: { bold: true, size: 10, color: { argb: 'FFFFFFFF' } } },
+    offWorked: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } }, font: { bold: true, size: 10, color: { argb: 'FF333333' } } },
+    single: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFB57EDC' } }, font: { bold: true, size: 10, color: { argb: 'FFFFFFFF' } } },
     empty: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } }, font: { size: 10, color: { argb: 'FF333333' } } },
   };
 
@@ -1394,6 +1405,31 @@ const writeAttendanceRegisterSheet = (
   dateRangeCell.font = { bold: true, size: 12, color: { argb: 'FF333333' } };
   dateRangeCell.fill = rangeFill;
   dateRangeCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  currentRow++;
+
+  // Legend row 1: color key — each item merged across a share of the columns
+  const legendItems: { text: string; argb?: string; fontArgb: string }[] = [
+    { text: 'P = Present', fontArgb: 'FF333333' },
+    { text: 'A = Absent', argb: 'FFDC3545', fontArgb: 'FFFFFFFF' },
+    { text: 'Off taken', argb: 'FFFFFF00', fontArgb: 'FF333333' },
+    { text: '/P = Worked on off', argb: 'FFFFFF00', fontArgb: 'FF333333' },
+    { text: 'P = Single punch', argb: 'FFB57EDC', fontArgb: 'FFFFFFFF' },
+  ];
+  const legendSpan = Math.max(1, Math.floor(colCount / legendItems.length));
+  let legendCol = 1;
+  legendItems.forEach((item, index) => {
+    let end = index === legendItems.length - 1 ? colCount : legendCol + legendSpan - 1;
+    if (end > colCount) end = colCount;
+    if (end < legendCol) end = legendCol;
+    if (end > legendCol) worksheet.mergeCells(currentRow, legendCol, currentRow, end);
+    const cell = worksheet.getRow(currentRow).getCell(legendCol);
+    cell.value = item.text;
+    if (item.argb) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: item.argb } };
+    cell.font = { bold: true, size: 9, color: { argb: item.fontArgb } };
+    cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    cell.border = bordered;
+    legendCol = end + 1;
+  });
   currentRow++;
 
   // Empty row

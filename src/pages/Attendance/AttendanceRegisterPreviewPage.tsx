@@ -12,7 +12,8 @@ const CELL_STYLES: Record<AttendanceRegisterCellKind, React.CSSProperties> = {
   present: {},
   absent: { backgroundColor: '#DC3545', color: '#FFFFFF', fontWeight: 'bold' },
   offTaken: { backgroundColor: '#FFFF00', color: '#333333', fontWeight: 'bold' },
-  offWorked: { backgroundColor: '#28A745', color: '#FFFFFF', fontWeight: 'bold' },
+  offWorked: { backgroundColor: '#FFFF00', color: '#333333', fontWeight: 'bold' },
+  single: { backgroundColor: '#B57EDC', color: '#FFFFFF', fontWeight: 'bold' },
   empty: { backgroundColor: '#F2F2F2' },
 };
 
@@ -79,6 +80,25 @@ export const AttendanceRegisterPreviewPage: React.FC = () => {
     border: '1px solid #CCCCCC',
     whiteSpace: 'nowrap' as const,
   };
+
+  const legendCellStyle = {
+    backgroundColor: '#FFFFFF',
+    color: '#333333',
+    fontSize: '13px',
+    textAlign: 'center' as const,
+    verticalAlign: 'middle' as const,
+    padding: '8px 12px',
+    border: '1px solid #CCCCCC',
+    whiteSpace: 'nowrap' as const,
+  };
+
+  const legendItems: { code: string; color: string; fontColor: string; text: string }[] = [
+    { code: 'P', color: '#FFFFFF', fontColor: '#333333', text: 'Present' },
+    { code: 'A', color: '#DC3545', fontColor: '#FFFFFF', text: 'Absent' },
+    { code: '', color: '#FFFF00', fontColor: '#333333', text: 'Off taken' },
+    { code: '/P', color: '#FFFF00', fontColor: '#333333', text: 'Worked on off' },
+    { code: 'P', color: '#B57EDC', fontColor: '#FFFFFF', text: 'Single punch' },
+  ];
 
   const fixedHeaderStyle = {
     backgroundColor: '#E7F3FF',
@@ -191,6 +211,32 @@ export const AttendanceRegisterPreviewPage: React.FC = () => {
               <tr>
                 <td style={rangeStyle}>
                   {data.formattedFromDate.toUpperCase()} TO {data.formattedToDate.toUpperCase()}
+                </td>
+              </tr>
+              <tr>
+                <td style={legendCellStyle}>
+                  <span style={{ display: 'inline-flex', gap: '18px', alignItems: 'center', justifyContent: 'center', flexWrap: 'wrap' }}>
+                    {legendItems.map((item, i) => (
+                      <span key={i} style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}>
+                        <span style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          minWidth: '34px',
+                          height: '22px',
+                          padding: '0 4px',
+                          backgroundColor: item.color,
+                          color: item.fontColor,
+                          fontWeight: 'bold',
+                          fontSize: '12px',
+                          border: '1px solid #CCCCCC',
+                        }}>
+                          {item.code}
+                        </span>
+                        = {item.text}
+                      </span>
+                    ))}
+                  </span>
                 </td>
               </tr>
             </tbody>
