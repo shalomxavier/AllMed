@@ -52,6 +52,7 @@ interface CalendarEntry {
   reason: string;
   duration?: 'full_day' | 'half_day';
   halfDayPeriod?: 'first_half' | 'second_half';
+  record: LeaveRecord;
 }
 
 interface RawPunch {
@@ -871,6 +872,7 @@ export const LeavesPage: React.FC = () => {
             reason: record.type === 'weekoff' ? 'Week Off' : (data.reason || 'Leave'),
             duration: data.duration,
             halfDayPeriod: data.halfDayPeriod,
+            record: data,
           };
           const existing = entries.get(date) || [];
           if (!existing.some((item) => item.key === entry.key)) entries.set(date, [...existing, entry]);
@@ -1244,9 +1246,25 @@ export const LeavesPage: React.FC = () => {
                       <p className="text-sm font-semibold text-secondary-900 truncate">{entry.employeeName || 'Unnamed Employee'}</p>
                       <p className="text-xs text-secondary-500">{entry.employeeCode || '—'}</p>
                     </div>
-                    <div className="text-right shrink-0">
-                      <span className={`inline-flex text-xs font-medium px-2 py-1 rounded-full ${colors.badge} ${colors.text}`}>{entry.reason}</span>
-                      {entry.type === 'leave' && <p className="text-[11px] text-secondary-500 mt-1">{period}</p>}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <div className="text-right">
+                        <span className={`inline-flex text-xs font-medium px-2 py-1 rounded-full ${colors.badge} ${colors.text}`}>{entry.reason}</span>
+                        {entry.type === 'leave' && <p className="text-[11px] text-secondary-500 mt-1">{period}</p>}
+                      </div>
+                      {entry.type === 'leave' && (canEditLeave || canDeleteLeave) && (
+                        <div className="flex items-center gap-1">
+                          {canEditLeave && (
+                            <button type="button" onClick={(e) => openEditLeave(entry.record, e)} className="p-1 rounded hover:bg-secondary-200 text-secondary-600">
+                              <Pencil size={14} />
+                            </button>
+                          )}
+                          {canDeleteLeave && (
+                            <button type="button" onClick={(e) => handleDeleteLeave(entry.record, e)} className="p-1 rounded hover:bg-red-100 text-red-600">
+                              <Trash2 size={14} />
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                 );
