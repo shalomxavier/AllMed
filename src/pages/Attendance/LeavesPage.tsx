@@ -960,7 +960,7 @@ export const LeavesPage: React.FC = () => {
           </button>
           <button onClick={() => navigate('/attendance/leave-counts')} className="btn-secondary">
             <BarChart3 size={16} />
-            Leave Counts
+            Leave Limits
           </button>
         </div>
         <div className="flex items-center justify-between gap-3 flex-wrap">

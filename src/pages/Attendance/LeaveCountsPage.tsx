@@ -331,7 +331,7 @@ export const LeaveCountsPage: React.FC = () => {
           <ArrowLeft size={20} className="text-secondary-600" />
         </button>
         <div className="flex-1">
-          <h1 className="page-title">Leave Counts</h1>
+          <h1 className="page-title">Leave Limits</h1>
           <p className="text-xs text-secondary-500">Employee-wise leave limits</p>
         </div>
       </div>
