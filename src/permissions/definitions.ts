@@ -19,6 +19,7 @@ export const PERMISSION_MODULES: PermissionModule[] = [
     items: [
       { key: 'employeeManagement', label: 'Employee Management', actions: ['view', 'add', 'edit', 'delete'] },
       { key: 'shiftAssignment', label: 'Shift Assignment', actions: ['view', 'add', 'edit', 'delete'] },
+      { key: 'branchTransfer', label: 'Branch Transfer', actions: ['edit'] },
     ],
   },
   {

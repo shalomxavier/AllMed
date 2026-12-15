@@ -6,6 +6,8 @@ interface DropdownItem {
   id: string;
   name: string;
   subtitle?: string;
+  /** Shown but cannot be toggled. */
+  disabled?: boolean;
 }
 
 interface MultiSelectDropdownProps {
@@ -161,8 +163,9 @@ export const MultiSelectDropdown: React.FC<MultiSelectDropdownProps> = ({
                     <button
                       key={item.id}
                       type="button"
+                      disabled={item.disabled}
                       onClick={() => toggleItem(item.id)}
-                      className="w-full px-3 py-2 text-sm text-left hover:bg-secondary-50 flex items-center gap-3 transition-colors"
+                      className="w-full px-3 py-2 text-sm text-left hover:bg-secondary-50 flex items-center gap-3 transition-colors disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:bg-transparent"
                     >
                       <div
                         className={`w-4 h-4 rounded border flex items-center justify-center flex-shrink-0 ${

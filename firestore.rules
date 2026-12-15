@@ -93,14 +93,36 @@ service cloud.firestore {
       return hasUserPermission(uid, 'users', 'roleManagement', 'edit');
     }
 
-    // Branch Managers may only touch leave records that belong to their branch.
+    // Branch Managers may only touch leave records that belong to their branch
+    // for dates the branch covers the employee: current members from
+    // memberSince onward (absent = unrestricted), former members up to and
+    // including their last day there (formerMembers). Undated records
+    // (recurring week-offs) only qualify for current members. Mirrors
+    // branchCoversEmployee in functions/src/branchScope.ts.
+    function isCurrentBranchMember(b, leave) {
+      return 'employeeIds' in b && leave.employeeId in b.employeeIds && (
+        !('memberSince' in b) ||
+        !(leave.employeeId in b.memberSince) ||
+        !('fromDate' in leave) ||
+        leave.fromDate >= b.memberSince[leave.employeeId]);
+    }
+
+    function isFormerBranchMember(b, leave) {
+      return 'formerMembers' in b &&
+        leave.employeeId in b.formerMembers &&
+        'toDate' in leave &&
+        leave.toDate is string &&
+        leave.toDate <= b.formerMembers[leave.employeeId];
+    }
+
     function canManageBranchEmployee(leave) {
+      let b = get(/databases/$(database)/documents/branches/$(leave.branchId)).data;
       return authenticated() &&
         getEffectiveRoleId(request.auth.uid) == 'branch-manager' &&
         leave.branchId is string &&
         leave.employeeId is string &&
-        get(/databases/$(database)/documents/branches/$(leave.branchId)).data.managerId == request.auth.uid &&
-        leave.employeeId in get(/databases/$(database)/documents/branches/$(leave.branchId)).data.employeeIds;
+        b.managerId == request.auth.uid &&
+        (isCurrentBranchMember(b, leave) || isFormerBranchMember(b, leave));
     }
 
     // Non-BM roles are unrestricted by scope; BM must satisfy branch scope.
@@ -267,11 +289,21 @@ service cloud.firestore {
       allow delete: if perm('masters', 'departments', 'delete');
     }
 
+    // memberSince/formerMembers drive date-scoped Branch Manager access and are
+    // written only by the assignEmployeeBranch callable.
     match /branches/{branchId} {
       allow read: if authenticated();
-      allow create: if perm('masters', 'branches', 'add');
-      allow update: if perm('masters', 'branches', 'edit');
+      allow create: if perm('masters', 'branches', 'add')
+        && !request.resource.data.keys().hasAny(['memberSince', 'formerMembers']);
+      allow update: if perm('masters', 'branches', 'edit')
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['memberSince', 'formerMembers']);
       allow delete: if perm('masters', 'branches', 'delete');
+    }
+
+    // Dated branch stints per employee; written only by assignEmployeeBranch.
+    match /employeeBranchHistory/{entryId} {
+      allow read: if authenticated();
+      allow write: if false;
     }
 
     match /enquiries/{enquiryId} {

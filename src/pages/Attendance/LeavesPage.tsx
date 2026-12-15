@@ -20,6 +20,7 @@ import {
   type LeaveLimitRecord,
   type ProposedLeaveAssignment,
 } from '@/utils/leaveLimits';
+import { inManagerScope, managerEmployeeIdsInRange, toManagerBranchScope, type ManagerBranchScope } from '@/utils/branchHistory';
 
 interface LeaveRecord {
   id: string;
@@ -213,7 +214,7 @@ export const LeavesPage: React.FC = () => {
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [deletingLeave, setDeletingLeave] = useState<LeaveRecord | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
-  const [branchesList, setBranchesList] = useState<{ id: string; name: string; employeeIds: string[] }[]>([]);
+  const [branchesList, setBranchesList] = useState<ManagerBranchScope[]>([]);
   const [branchFilter, setBranchFilter] = useState('');
   const [managerBranch, setManagerBranch] = useState<string | null>(null);
   const [managerBranchId, setManagerBranchId] = useState<string | null>(null);
@@ -245,9 +246,9 @@ export const LeavesPage: React.FC = () => {
       const filteredEmployees = employeesData.filter((e) => !e.employeeCodeInDevice?.startsWith('Del'));
 
       // Build branchesList
-      const branchesData: { id: string; name: string; employeeIds: string[] }[] = [];
+      const branchesData: ManagerBranchScope[] = [];
       branchesSnap.forEach((d) => {
-        branchesData.push({ id: d.id, name: d.data().name || '', employeeIds: d.data().employeeIds || [] });
+        branchesData.push(toManagerBranchScope(d.id, d.data()));
       });
       setBranchesList(branchesData);
 
@@ -372,10 +373,29 @@ export const LeavesPage: React.FC = () => {
 
   const getEmployeeIdForLeave = (leave: LeaveRecord) => leave.employeeId || employees.find((employee) => employee.employeeCode === leave.employeeCode)?.id || '';
 
-  const getBranchIdForEmployee = (employeeId?: string) => {
+  // The branch that covered the employee on the leave dates (current members
+  // from memberSince, former members up to their last day). Branch Managers
+  // always stamp their own branch; the rules check its date coverage.
+  const getBranchIdForEmployee = (employeeId?: string, dates: string[] = []) => {
     if (!employeeId) return '';
     if (isBranchManager) return managerBranchId || '';
-    return branchesList.find((branch) => branch.employeeIds.includes(employeeId))?.id || '';
+    const sorted = [...dates].sort();
+    if (sorted.length === 0) return branchesList.find((branch) => branch.employeeIds.includes(employeeId))?.branchId || '';
+    return branchesList.find((branch) => inManagerScope(branch, employeeId, sorted[0], sorted[sorted.length - 1]))?.branchId || '';
+  };
+
+  // Returns an error message when the dates cannot be stamped with one branch.
+  const leaveBranchError = (employeeId: string, dates: string[]): string => {
+    if (!employeeId || dates.length === 0) return '';
+    const sorted = [...dates].sort();
+    const [first, last] = [sorted[0], sorted[sorted.length - 1]];
+    if (isBranchManager) {
+      const scope = branchesList.find((branch) => branch.branchId === managerBranchId);
+      return scope && inManagerScope(scope, employeeId, first, last) ? '' : 'Some dates fall outside the employee\'s time at your branch.';
+    }
+    const coversAll = branchesList.some((branch) => inManagerScope(branch, employeeId, first, last));
+    const coversAny = sorted.some((date) => branchesList.some((branch) => inManagerScope(branch, employeeId, date, date)));
+    return !coversAll && coversAny ? 'These dates span a branch transfer. Split the leave at the transfer date.' : '';
   };
 
   const handleEditLeaveSubmit = async (e: React.FormEvent) => {
@@ -398,7 +418,12 @@ export const LeavesPage: React.FC = () => {
 
       const sorted = [...editLeaveForm.dates].sort();
       const employeeId = getEmployeeIdForLeave(editingLeave);
-      const branchId = getBranchIdForEmployee(employeeId);
+      const branchError = leaveBranchError(employeeId, sorted);
+      if (branchError) {
+        showToast('error', branchError);
+        return;
+      }
+      const branchId = getBranchIdForEmployee(employeeId, sorted);
       await updateDoc(doc(db, 'leaves', editingLeave.id), {
         dates: sorted,
         fromDate: sorted[0],
@@ -433,7 +458,7 @@ export const LeavesPage: React.FC = () => {
     try {
       const db = getFirestore();
       const employeeId = getEmployeeIdForLeave(deletingLeave);
-      const branchId = getBranchIdForEmployee(employeeId);
+      const branchId = getBranchIdForEmployee(employeeId, deletingLeave.dates ?? []);
       if (isBranchManager && (!deletingLeave.branchId || !deletingLeave.employeeId) && branchId && employeeId) {
         await updateDoc(doc(db, 'leaves', deletingLeave.id), { branchId, employeeId });
       }
@@ -533,6 +558,13 @@ export const LeavesPage: React.FC = () => {
       }
 
       const sortedEntries = Object.entries(bulkLeaveDateMap).sort(([a], [b]) => a.localeCompare(b));
+      const outOfScope = [...bulkLeaveSelectedIds].flatMap((empId) => sortedEntries
+        .filter(([date]) => leaveBranchError(empId, [date]))
+        .map(([date]) => `${employees.find((e) => e.id === empId)?.employeeName || empId} (${date})`));
+      if (outOfScope.length > 0) {
+        showToast('error', `Outside the employee's time at your branch: ${outOfScope.slice(0, 5).join(', ')}${outOfScope.length > 5 ? '…' : ''}`);
+        return;
+      }
       for (const empId of bulkLeaveSelectedIds) {
         const employee = employees.find((e) => e.id === empId);
         if (!employee) continue;
@@ -542,7 +574,7 @@ export const LeavesPage: React.FC = () => {
             employeeId: employee.id,
             employeeCode: employee.employeeCode,
             employeeName: employee.employeeName,
-            ...(getBranchIdForEmployee(employee.id) ? { branchId: getBranchIdForEmployee(employee.id) } : {}),
+            ...(getBranchIdForEmployee(employee.id, [date]) ? { branchId: getBranchIdForEmployee(employee.id, [date]) } : {}),
             dates: [date],
             fromDate: date,
             toDate: date,
@@ -789,12 +821,19 @@ export const LeavesPage: React.FC = () => {
   const filteredByControls = allRecords.filter((r) => {
     const data = r.data as any;
 
-    // Branch filter (branches collection is the source of truth)
+    // Branch filter (branches collection is the source of truth). Dated records
+    // show under the branch that covered the employee on those dates, so a
+    // former branch keeps its pre-transfer records; undated (recurring)
+    // week-offs follow current membership.
     if (branchFilter) {
       const branchData = branchesList.find((b) => b.name === branchFilter);
-      const branchEmployeeIds = branchData?.employeeIds || [];
       const employee = employees.find((e) => e.employeeCode === data.employeeCode);
-      if (!employee || !branchEmployeeIds.includes(employee.id)) return false;
+      if (!branchData || !employee) return false;
+      const recordDates: string[] = (data.dates?.length ? [...data.dates] : [data.fromDate, data.toDate].filter(Boolean)).sort();
+      const visible = recordDates.length > 0
+        ? inManagerScope(branchData, employee.id, recordDates[0], recordDates[recordDates.length - 1])
+        : branchData.employeeIds.includes(employee.id);
+      if (!visible) return false;
     }
 
     // Type filter
@@ -1002,7 +1041,7 @@ export const LeavesPage: React.FC = () => {
                 <>
                   <option value="">All Branches</option>
                   {branchesList.map((branch) => (
-                    <option key={branch.id} value={branch.name}>
+                    <option key={branch.branchId} value={branch.name}>
                       {branch.name}
                     </option>
                   ))}
@@ -1429,10 +1468,11 @@ export const LeavesPage: React.FC = () => {
 
                     // Branch filter using branches collection as source of truth.
                     // Branch Managers are locked to their own branch; others follow the selected branch filter (if any).
+                    // Former members stay selectable for dates before their transfer.
                     const effectiveBranch = isBranchManager ? managerBranch : branchFilter;
                     if (effectiveBranch) {
                       const branchData = branchesList.find((b) => b.name === effectiveBranch);
-                      const branchEmployeeIds = branchData?.employeeIds || [];
+                      const branchEmployeeIds = branchData ? managerEmployeeIdsInRange(branchData, '0000-01-01', '9999-12-31') : [];
                       return matchesSearch && branchEmployeeIds.includes(emp.id);
                     }
 

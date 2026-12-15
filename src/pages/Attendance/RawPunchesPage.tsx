@@ -8,6 +8,8 @@ import { useAuthContext } from '@/contexts/AuthContext';
 import { useRole, usePermissions } from '@/permissions';
 import { RedSpinner, useToast } from '@/components/common';
 import { timeToMinutes } from '@/utils/shiftAssignments';
+import { branchOnDate, groupHistoryByEmployee, wasAtBranchInRange, type BranchHistoryEntry } from '@/utils/branchHistory';
+import { getAllBranchHistory } from '@/services/firestore/branchTransferService';
 import {
   assignSessionsToShifts,
   computeShiftMetrics,
@@ -132,6 +134,8 @@ export const RawPunchesPage: React.FC = () => {
   const [employeeMap, setEmployeeMap] = useState<Record<string, string>>({});
   const [departmentMap, setDepartmentMap] = useState<Record<string, string>>({});
   const [workLocationMap, setWorkLocationMap] = useState<Record<string, string>>({});
+  const [employeeDocIdMap, setEmployeeDocIdMap] = useState<Record<string, string>>({});
+  const [branchHistory, setBranchHistory] = useState<Map<string, BranchHistoryEntry[]>>(new Map());
   const [employeeCodeOriginalMap, setEmployeeCodeOriginalMap] = useState<Record<string, string>>({});
   const [branchesList, setBranchesList] = useState<{ id: string; name: string; employeeIds: string[] }[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -488,12 +492,17 @@ export const RawPunchesPage: React.FC = () => {
   // instead of silently falling back to "no filter".
   // Matches by employee.workLocation (same source of truth used by EmployeesPage,
   // ReportsPage, InsightsPage) rather than branches.employeeIds, which can go stale.
-  const getUserIdsForBranch = (branchName: string): string[] | null => {
+  // Branch membership is resolved per date from employeeBranchHistory, so a
+  // transferred employee belongs to each branch only for their stint there.
+  const getUserIdsForBranch = (branchName: string, from: string, to: string): string[] | null => {
     if (!branchName) return null;
     return Object.entries(workLocationMap)
-      .filter(([, loc]) => loc === branchName)
+      .filter(([key, loc]) => wasAtBranchInRange(branchHistory, employeeDocIdMap[key] ?? '', branchName, from || '0000-01-01', to || '9999-12-31', loc))
       .map(([key]) => employeeCodeOriginalMap[key] ?? key);
   };
+
+  const recordLocation = (key: string, attendanceDate: string): string =>
+    branchOnDate(branchHistory, employeeDocIdMap[key] ?? '', attendanceDate, workLocationMap[key] || '');
 
   const buildQueryConstraints = (from: string, to: string, userIds: string[] | null, cursor?: QueryDocumentSnapshot<DocumentData>) => {
     const constraints: any[] = [orderBy('logDate', 'desc')];
@@ -529,7 +538,7 @@ export const RawPunchesPage: React.FC = () => {
     activeFilters.current = { fromDate: from, toDateFilter: to, locationFilter: loc };
     setLoading(true);
     try {
-      const userIds = getUserIdsForBranch(loc);
+      const userIds = getUserIdsForBranch(loc, from, to);
       // Branch selected but no employees match it: show zero results instead of
       // silently skipping the filter (Firestore 'in' rejects empty arrays).
       if (userIds !== null && userIds.length === 0) {
@@ -562,7 +571,7 @@ export const RawPunchesPage: React.FC = () => {
     activeFilters.current = { fromDate: from, toDateFilter: to, locationFilter: loc };
     setLoading(true);
     try {
-      const userIds = getUserIdsForBranch(loc);
+      const userIds = getUserIdsForBranch(loc, from, to);
       if (userIds !== null && userIds.length === 0) {
         setAllPunches([]);
         setLastDoc(null);
@@ -596,7 +605,7 @@ export const RawPunchesPage: React.FC = () => {
     const { fromDate: from, toDateFilter: to, locationFilter: loc } = activeFilters.current;
     setLoadingMore(true);
     try {
-      const userIds = getUserIdsForBranch(loc);
+      const userIds = getUserIdsForBranch(loc, from, to);
       if (userIds !== null && userIds.length === 0) {
         setHasMore(false);
         return;
@@ -678,17 +687,19 @@ export const RawPunchesPage: React.FC = () => {
   const fetchEmployees = async () => {
     if (!currentUser) return;
     try {
-      const snapshot = await getDocs(collection(db, 'employees'));
       const map: Record<string, string> = {};
       const deptMap: Record<string, string> = {};
       const workLocMap: Record<string, string> = {};
       const originalCaseMap: Record<string, string> = {};
       const leaveCodeMap: Record<string, string> = {};
+      const docIdMap: Record<string, string> = {};
+      const [snapshot, history] = await Promise.all([getDocs(collection(db, 'employees')), getAllBranchHistory()]);
       snapshot.forEach((doc) => {
         const data = doc.data();
         const rawCode = (data.employeeCodeInDevice ?? '').toString().trim();
         const key = rawCode.toLowerCase();
         if (key) {
+          docIdMap[key] = doc.id;
           map[key] = data.employeeName ?? '';
           deptMap[key] = data.department ?? '';
           workLocMap[key] = data.workLocation ?? '';
@@ -701,6 +712,8 @@ export const RawPunchesPage: React.FC = () => {
       setWorkLocationMap(workLocMap);
       setEmployeeCodeOriginalMap(originalCaseMap);
       setEmployeeLeaveCodeMap(leaveCodeMap);
+      setEmployeeDocIdMap(docIdMap);
+      setBranchHistory(groupHistoryByEmployee(history));
       setEmployeesLoaded(true);
     } catch (error) {
       console.error('Error fetching employees:', error);
@@ -957,7 +970,7 @@ export const RawPunchesPage: React.FC = () => {
     if (!currentUser) return [];
     const all: RawPunch[] = [];
     let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
-    const userIds = getUserIdsForBranch(loc);
+    const userIds = getUserIdsForBranch(loc, from, to);
     if (userIds !== null && userIds.length === 0) return [];
     while (true) {
       const constraints = buildQueryConstraints(from, to, userIds, cursor || undefined);
@@ -1096,7 +1109,7 @@ export const RawPunchesPage: React.FC = () => {
           userId,
           employeeName: employeeMap[key] ?? '',
           department: departmentMap[key] ?? '',
-          location: workLocationMap[key] || '',
+          location: recordLocation(key, attendanceDate),
           shift,
           date,
           inTime: inDate,
@@ -1149,6 +1162,7 @@ export const RawPunchesPage: React.FC = () => {
             if (exportToDate && recordDateStr > exportToDate) return false;
           }
         }
+        if (locationFilter && record.location !== locationFilter) return false;
 
         if (debouncedSearch.trim()) {
           const q = debouncedSearch.toLowerCase();
@@ -1170,7 +1184,7 @@ export const RawPunchesPage: React.FC = () => {
     }
   };
 
-  const dailyRecords: DailyRecord[] = useMemo(() => computeDailyRecords(allPunches), [allPunches, employeeMap, departmentMap, workLocationMap, shiftsMap, editedPunchIds, halfDayLeavesMap, employeeLeaveCodeMap]);
+  const dailyRecords: DailyRecord[] = useMemo(() => computeDailyRecords(allPunches), [allPunches, employeeMap, departmentMap, workLocationMap, employeeDocIdMap, branchHistory, shiftsMap, editedPunchIds, halfDayLeavesMap, employeeLeaveCodeMap]);
 
   const filteredRecords = dailyRecords.filter((record) => {
     // The underlying fetch is widened by one day so night-shift merges work, but
@@ -1183,6 +1197,8 @@ export const RawPunchesPage: React.FC = () => {
         if (toDateFilter && recordDateStr > toDateFilter) return false;
       }
     }
+    // Transferred employees only appear under a branch for their stint there.
+    if (locationFilter && record.location !== locationFilter) return false;
 
     if (debouncedSearch.trim()) {
       const q = debouncedSearch.toLowerCase();

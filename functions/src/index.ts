@@ -21,3 +21,5 @@ export {
   removeExistingShiftAssignment,
   changeExistingShiftAssignmentForDate,
 } from './shiftAssignments';
+
+export { assignEmployeeBranch } from './branchTransfers';

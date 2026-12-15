@@ -6,6 +6,8 @@ import { PageContainer, RedSpinner } from '@/components/common';
 import { ChartBreakdown, PieChart } from '@/pages/DMS/dashboard/PieChart';
 import { useAuthContext } from '@/contexts/AuthContext';
 import { useRole } from '@/permissions';
+import { branchOnDate, groupHistoryByEmployee } from '@/utils/branchHistory';
+import { getAllBranchHistory } from '@/services/firestore/branchTransferService';
 
 interface Employee {
   employeeCode?: string;
@@ -482,14 +484,17 @@ export const InsightsPage: React.FC = () => {
         const firestore = getFirestore();
         const futureDateSelected = isFutureDate(selectedDate);
 
-        // 1. Fetch employees first. When a branch is selected, ask Firestore to filter
-        // so we do not read the entire company roster on every date change.
-        const employeesQuery = branchFilter
-          ? query(collection(firestore, 'employees'), where('workLocation', '==', branchFilter))
-          : collection(firestore, 'employees');
-        const employeesSnapshot = await getDocs(employeesQuery);
+        // 1. Fetch employees first. A branch filter matches the branch each
+        // employee belonged to on the selected date (employeeBranchHistory),
+        // falling back to workLocation for employees without history.
+        const [employeesSnapshot, history] = await Promise.all([
+          getDocs(collection(firestore, 'employees')),
+          branchFilter ? getAllBranchHistory().then(groupHistoryByEmployee) : Promise.resolve(new Map()),
+        ]);
 
         const employees = employeesSnapshot.docs
+          .filter((employee) => !branchFilter
+            || branchOnDate(history, employee.id, selectedDate, employee.data().workLocation ?? '') === branchFilter)
           .map((employee) => employee.data() as Employee)
           .filter((employee) => isEmployeeActiveOnDate(employee, selectedDate));
         const hasActiveEmployees = employees.length > 0;

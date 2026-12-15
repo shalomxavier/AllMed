@@ -310,6 +310,50 @@ describe('shiftAssignments direct user permission enforcement', () => {
     );
   });
 
+  it('scopes a former branch manager to dates up to the employee\'s last day', async () => {
+    const users = { bm: { roleId: 'branch-manager', designation: 'Branch Manager', permissions: BM_ALL_ACTIONS } };
+    const branches = [{ managerId: 'bm', employeeIds: [], formerMembers: { e1: '2026-01-31' }, shiftIds: ['s1'] }];
+
+    dbFor({ users, branches });
+    await changeExistingShiftAssignmentForDate(
+      { employeeId: 'e1', sourceShiftId: 's1', destinationShiftId: 's1', assignmentId: 'a1', date: '2026-01-15' },
+      ctx('bm')
+    );
+
+    dbFor({ users, branches });
+    await expectDenied(
+      addExistingShiftAssignment({ employeeId: 'e1', shiftId: 's1', fromDate: '2026-02-01', toDate: '2026-02-10' }, ctx('bm'))
+    );
+
+    dbFor({ users, branches });
+    const removed = await removeExistingShiftAssignment({ employeeId: 'e1', shiftId: 's1', assignmentId: 'a1' }, ctx('bm'));
+    assert.deepEqual(removed, { success: true });
+  });
+
+  it('scopes a new branch manager to dates from memberSince onward', async () => {
+    const users = { bm: { roleId: 'branch-manager', designation: 'Branch Manager', permissions: BM_ALL_ACTIONS } };
+    const branches = [{ managerId: 'bm', employeeIds: ['e1'], memberSince: { e1: '2026-02-01' }, shiftIds: ['s1', 's2'] }];
+    const shifts = {
+      s1: { ...SLOT, employees: [{ ...ASSIGNMENT }] },
+      s2: { startTime: '18:00', endTime: '22:00', employees: [] },
+    };
+
+    dbFor({ users, branches, shifts });
+    await expectDenied(removeExistingShiftAssignment({ employeeId: 'e1', shiftId: 's1', assignmentId: 'a1' }, ctx('bm')));
+
+    dbFor({ users, branches, shifts });
+    const added = await addExistingShiftAssignment({ employeeId: 'e1', shiftId: 's2', fromDate: '2026-02-01', toDate: '2026-02-10' }, ctx('bm'));
+    assert.ok(added.assignmentId);
+
+    dbFor({ users, branches, shifts });
+    await expectDenied(
+      updateExistingShiftAssignment(
+        { employeeId: 'e1', sourceShiftId: 's1', destinationShiftId: 's2', assignmentId: 'a1', fromDate: '2026-02-01', toDate: '2026-02-10' },
+        ctx('bm')
+      )
+    );
+  });
+
   it('DENIES a user with no permissions field at all', async () => {
     dbFor({
       users: { legacy: { roleId: 'hr', designation: 'HR' } },

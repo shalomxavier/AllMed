@@ -11,6 +11,7 @@ import { usePopupDismiss } from '@/hooks/usePopupDismiss';
 import { LeaveLimitFailureMessage } from '@/components/attendance/LeaveLimitFailureMessage';
 import { LeaveTypeLegend, leaveDotClass } from '@/components/attendance/LeaveOptionMenu';
 import { shiftAssignmentsService } from '@/services/firestore/shiftAssignmentsService';
+import { managerEmployeeIdsInRange, toManagerBranchScope } from '@/utils/branchHistory';
 import {
   formatLeaveCount,
   formatLeaveLimitFailures,
@@ -297,7 +298,9 @@ export const ShiftsPage: React.FC = () => {
             const branchData = branchDoc.data();
             setManagerBranchId(branchDoc.id);
             console.log('Branch data:', branchData);
-            allowedEmployeeIds = branchData.employeeIds || [];
+            // Former members stay listed for their pre-transfer dates; the
+            // shift-assignment callables enforce the date scope.
+            allowedEmployeeIds = managerEmployeeIdsInRange(toManagerBranchScope(branchDoc.id, branchData), '0000-01-01', '9999-12-31');
             console.log('Allowed employee IDs:', allowedEmployeeIds);
           } else {
             console.log('No branches found for this manager - showing no employees');

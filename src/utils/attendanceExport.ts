@@ -12,6 +12,10 @@ import {
   type TimedPunch,
 } from '@/utils/shiftAttendance';
 import { getStoredLeaveDates, type StoredLeaveRecord } from '@/utils/leaveLimits';
+import { branchOnDate, expandToStints, groupHistoryByEmployee, outsideStint, wasAtBranchInRange, type BranchHistoryEntry } from '@/utils/branchHistory';
+import { getAllBranchHistory } from '@/services/firestore/branchTransferService';
+
+const loadBranchHistory = async (): Promise<Map<string, BranchHistoryEntry[]>> => groupHistoryByEmployee(await getAllBranchHistory());
 
 const worksheetColumnLetter = (col: number): string => {
   let result = '';
@@ -144,7 +148,7 @@ export const getMonthlyReportData = async (fromDate: string, exportToDate: strin
   if (!fromDate || !exportToDate) return null;
 
   // Fetch all employees and build workLocationMap
-  const employeesSnapshot = await getDocs(collection(db, 'employees'));
+  const [employeesSnapshot, branchHistory] = await Promise.all([getDocs(collection(db, 'employees')), loadBranchHistory()]);
   const employees: any[] = [];
   const workLocationMap: Record<string, string> = {};
   employeesSnapshot.forEach((doc) => {
@@ -164,17 +168,16 @@ export const getMonthlyReportData = async (fromDate: string, exportToDate: strin
     });
   });
 
-  // Filter employees by branch if location is specified
-  const branchFilteredEmployees = location 
-    ? employees.filter((e) => e.workLocation === location)
-    : employees;
+  // One row per branch stint in the range (filtered to the selected branch);
+  // days outside a row's stint are left blank and excluded from its totals.
+  const branchFilteredEmployees = expandToStints(employees, branchHistory, fromDate, exportToDate, location);
 
   // Get employee codes for filtering punches
-  const employeeCodes = branchFilteredEmployees.flatMap((employee) =>
+  const employeeCodes = [...new Set(branchFilteredEmployees.flatMap((employee) =>
     [employee.employeeCode, employee.employeeCodeInDevice]
       .filter(Boolean)
       .map((code) => code.toString())
-  );
+  ))];
 
   const punches = await fetchRawPunchesForEmployees(fromDate, exportToDate, employeeCodes);
 
@@ -246,13 +249,16 @@ export const getMonthlyReportData = async (fromDate: string, exportToDate: strin
     const recordCodes = [employee.employeeCode, employee.employeeCodeInDevice]
       .filter(Boolean)
       .map((code) => code.toString().trim().toLowerCase());
-    const hasPunch = punches.some((p) => recordCodes.includes((p.userId ?? '').trim().toLowerCase()));
+    const hasPunch = punches.some((p) => {
+      const punchDate = toDate(p.logDate)?.toISOString().split('T')[0];
+      return recordCodes.includes((p.userId ?? '').trim().toLowerCase()) && Boolean(punchDate) && !outsideStint(employee, punchDate!);
+    });
     if (hasPunch) return true;
     if ((employee.employmentStatus ?? '').toString().trim().toLowerCase() === 'inactive') return false;
 
     const shiftCode = (employee.employeeCode ?? empCode).toString().trim().toLowerCase();
     const shifts = shiftsByCode[shiftCode] ?? [];
-    return shifts.some((s) => s.fromDate && s.toDate && s.fromDate <= exportToDate && s.toDate >= fromDate);
+    return shifts.some((s) => s.fromDate && s.toDate && s.fromDate <= employee.stintTo && s.toDate >= employee.stintFrom);
   });
 
   // Generate date range
@@ -305,6 +311,13 @@ export const getMonthlyReportData = async (fromDate: string, exportToDate: strin
     const claimedPunchIds = new Set<string>();
 
     dateRange.forEach((dateStr) => {
+      if (outsideStint(employee, dateStr)) {
+        inTimes.push('');
+        outTimes.push('');
+        durations.push('');
+        statuses.push('');
+        return;
+      }
       const dayPunches = empPunches.filter((p) => {
         if (claimedPunchIds.has(p.id)) return false;
         const d = toDate(p.logDate);
@@ -731,15 +744,17 @@ export const getDailyReportData = async (fromDate: string, exportToDate: string,
   if (!fromDate || !exportToDate) return null;
 
   // Fetch all employees and build lookup maps
-  const employeesSnapshot = await getDocs(collection(db, 'employees'));
+  const [employeesSnapshot, branchHistory] = await Promise.all([getDocs(collection(db, 'employees')), loadBranchHistory()]);
   const employeeMap: Record<string, string> = {};
   const departmentMap: Record<string, string> = {};
   const workLocationMap: Record<string, string> = {};
+  const employeeIdMap: Record<string, string> = {};
   const employees: any[] = [];
 
   employeesSnapshot.forEach((doc) => {
     const data = doc.data();
     const employee = {
+      id: doc.id,
       employeeCode: data.employeeCode,
       employeeCodeInDevice: data.employeeCodeInDevice,
       employeeName: data.employeeName,
@@ -756,12 +771,14 @@ export const getDailyReportData = async (fromDate: string, exportToDate: string,
       employeeMap[key] = employee.employeeName ?? '';
       departmentMap[key] = employee.department ?? '';
       workLocationMap[key] = employee.workLocation ?? '';
+      employeeIdMap[key] = employee.id;
     });
   });
 
-  // Filter employees by branch if location is specified
+  // Filter employees by branch if location is specified: anyone at that
+  // branch for part of the range; rows are filtered per date below.
   const filteredEmployees = location
-    ? employees.filter((e) => e.workLocation === location)
+    ? employees.filter((e) => wasAtBranchInRange(branchHistory, e.id, location, fromDate, exportToDate, e.workLocation ?? ''))
     : employees;
 
   // Build the set of userIds to query (employeeCode and/or employeeCodeInDevice)
@@ -903,7 +920,7 @@ export const getDailyReportData = async (fromDate: string, exportToDate: string,
         userId,
         employeeName: employeeMap[key] ?? '',
         department: departmentMap[key] ?? '',
-        location: workLocationMap[key] ?? '',
+        location: branchOnDate(branchHistory, employeeIdMap[key] ?? '', attendanceDate, workLocationMap[key] ?? ''),
         shift,
         date,
         inTime: inDate,
@@ -929,7 +946,7 @@ export const getDailyReportData = async (fromDate: string, exportToDate: string,
       const punchIds = new Set(shiftSessions.flatMap((s) => [...s.inPunches, ...s.outPunches].map((p) => p.id)));
       return buildRecord(shift, sorted.filter((p) => punchIds.has(p.id)), shiftSessions);
     });
-  });
+  }).filter((record) => !location || record.location === location);
 
   const localFormatTimeHHMM = (date: Date | null): string => {
     if (!date) return '';
@@ -1143,6 +1160,7 @@ export const getAttendanceRegisterData = async (fromDate: string, exportToDate: 
   if (!fromDate || !exportToDate) return null;
 
   interface RegisterEmployeeRecord {
+    id: string;
     employeeCode?: string;
     employeeCodeInDevice?: string;
     employeeName?: string;
@@ -1151,11 +1169,12 @@ export const getAttendanceRegisterData = async (fromDate: string, exportToDate: 
     employmentStatus?: string;
   }
 
-  const employeesSnapshot = await getDocs(collection(db, 'employees'));
+  const [employeesSnapshot, branchHistory] = await Promise.all([getDocs(collection(db, 'employees')), loadBranchHistory()]);
   const employees: RegisterEmployeeRecord[] = [];
   employeesSnapshot.forEach((doc) => {
     const data = doc.data();
     employees.push({
+      id: doc.id,
       employeeCode: data.employeeCode,
       employeeCodeInDevice: data.employeeCodeInDevice,
       employeeName: data.employeeName,
@@ -1165,15 +1184,14 @@ export const getAttendanceRegisterData = async (fromDate: string, exportToDate: 
     });
   });
 
-  const branchFilteredEmployees = location
-    ? employees.filter((e) => e.workLocation === location)
-    : employees;
+  // One row per branch stint; days outside a row's stint are blank and uncounted.
+  const branchFilteredEmployees = expandToStints(employees, branchHistory, fromDate, exportToDate, location);
 
-  const employeeCodes = branchFilteredEmployees.flatMap((employee) =>
+  const employeeCodes = [...new Set(branchFilteredEmployees.flatMap((employee) =>
     [employee.employeeCode, employee.employeeCodeInDevice]
       .filter((code): code is string => Boolean(code))
       .map((code) => code.toString())
-  );
+  ))];
 
   const punches = await fetchRawPunchesForEmployees(fromDate, exportToDate, employeeCodes);
 
@@ -1233,15 +1251,18 @@ export const getAttendanceRegisterData = async (fromDate: string, exportToDate: 
       .filter((code): code is string => Boolean(code))
       .map((code) => code.toString().trim().toLowerCase());
     if (recordCodes.length === 0) return false;
-    const hasPunch = punches.some((p) => recordCodes.includes((p.userId ?? '').trim().toLowerCase()));
+    const hasPunch = punches.some((p) => {
+      const punchDate = toDate(p.logDate)?.toISOString().split('T')[0];
+      return recordCodes.includes((p.userId ?? '').trim().toLowerCase()) && Boolean(punchDate) && !outsideStint(employee, punchDate!);
+    });
     if (hasPunch) return true;
     if ((employee.employmentStatus ?? '').toString().trim().toLowerCase() === 'inactive') return false;
 
     const key = (employee.employeeCode ?? '').toString().trim().toLowerCase();
     const hasShift = (shiftsByCode[key] ?? []).some((s) =>
-      (!s.fromDate || s.fromDate <= exportToDate) && (!s.toDate || s.toDate >= fromDate)
+      (!s.fromDate || s.fromDate <= employee.stintTo) && (!s.toDate || s.toDate >= employee.stintFrom)
     );
-    const hasLeave = Object.keys(leaveMap[key] ?? {}).length > 0;
+    const hasLeave = Object.keys(leaveMap[key] ?? {}).some((dateStr) => !outsideStint(employee, dateStr));
     return hasShift || hasLeave;
   });
 
@@ -1258,6 +1279,7 @@ export const getAttendanceRegisterData = async (fromDate: string, exportToDate: 
     const claimedPunchIds = new Set<string>();
 
     const cells: AttendanceRegisterCell[] = dateRange.map((dateStr) => {
+      if (outsideStint(employee, dateStr)) return { label: '', kind: 'empty' };
       const leave = empLeaveMap[dateStr];
       const dayShifts = employeeShifts.filter((s) =>
         (!s.fromDate || dateStr >= s.fromDate) && (!s.toDate || dateStr <= s.toDate)
@@ -1608,14 +1630,15 @@ export const getShiftReportData = async (fromDate: string, exportToDate: string,
   const dateRange = generateDateRange(fromDate, exportToDate);
   const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
-  const employeesSnapshot = await getDocs(collection(db, 'employees'));
-  const employeeMap: Record<string, { name: string; designation: string; department: string; workLocation: string; employmentStatus: string; recordCodes: string[] }> = {};
+  const [employeesSnapshot, branchHistory] = await Promise.all([getDocs(collection(db, 'employees')), loadBranchHistory()]);
+  const employeeMap: Record<string, { id: string; name: string; designation: string; department: string; workLocation: string; employmentStatus: string; recordCodes: string[] }> = {};
   employeesSnapshot.forEach((doc) => {
     const data = doc.data();
-    if (location && data.workLocation !== location) return;
+    if (location && !wasAtBranchInRange(branchHistory, doc.id, location, fromDate, exportToDate, data.workLocation ?? '')) return;
     const code = (data.employeeCode ?? '').toString().trim().toLowerCase();
     if (code) {
       employeeMap[code] = {
+        id: doc.id,
         name: data.employeeName ?? '',
         designation: data.designation ?? '',
         department: data.department ?? '',
@@ -1702,21 +1725,32 @@ export const getShiftReportData = async (fromDate: string, exportToDate: string,
     });
   });
 
-  const employees: ShiftMatrixEmployee[] = Object.entries(employeeMap)
-    .filter(([code, info]) => {
-      const hasShift = Object.keys(shiftAssignments[code] ?? {}).length > 0;
-      const hasLeave = Object.keys(leaveMap[code] ?? {}).length > 0;
+  // One row per branch stint; days outside a row's stint are blank.
+  const stintRows = expandToStints(
+    Object.entries(employeeMap).map(([code, info]) => ({ ...info, code })),
+    branchHistory,
+    fromDate,
+    exportToDate,
+    location,
+  );
+  const employees: ShiftMatrixEmployee[] = stintRows
+    .filter((info) => {
+      const inStint = (dateStr: string) => !outsideStint(info, dateStr);
+      const hasShift = Object.keys(shiftAssignments[info.code] ?? {}).some(inStint);
+      const hasLeave = Object.keys(leaveMap[info.code] ?? {}).some(inStint);
       const hasRecords = info.recordCodes.some((recordCode) => codesWithRecords.has(recordCode));
       const isInactive = info.employmentStatus.toString().trim().toLowerCase() === 'inactive';
       return (hasShift || hasLeave) && (!isInactive || hasRecords);
     })
-    .map(([code, info]) => ({
-      code: code.toUpperCase(),
+    .map((info) => ({
+      code: info.code.toUpperCase(),
       name: info.name,
       designation: info.designation,
       department: info.department,
       location: info.workLocation,
       values: dateRange.map((dateStr) => {
+        const code = info.code;
+        if (outsideStint(info, dateStr)) return '';
         const leaveValue = leaveMap[code]?.[dateStr];
         const shiftValue = (shiftAssignments[code]?.[dateStr] ?? []).join(' · ');
         if (leaveValue?.includes('/ HD-')) return shiftValue ? `${shiftValue} / ${leaveValue}` : leaveValue;

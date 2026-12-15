@@ -2,8 +2,9 @@ import * as admin from 'firebase-admin';
 import * as functions from 'firebase-functions';
 import { db } from './config';
 import { hasUserPermission, isBranchManager } from './permissions';
+import { branchCoversEmployee } from './branchScope';
 
-type Assignment = {
+export type Assignment = {
   assignmentId?: string;
   employeeId?: string;
   employeeCode?: string;
@@ -12,22 +13,22 @@ type Assignment = {
   toDate?: string;
 };
 
-type Slot = {
+export type Slot = {
   id: string;
   startTime: string;
   endTime: string;
   employees: Assignment[];
 };
 
-type EmployeeIdentity = {
+export type EmployeeIdentity = {
   id: string;
   employeeCode: string;
   employeeName: string;
 };
 
-const normalize = (value?: string): string => (value ?? '').trim().toLowerCase();
-const assignmentId = (): string => db.collection('_ids').doc().id;
-const validDate = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+export const normalize = (value?: string): string => (value ?? '').trim().toLowerCase();
+export const assignmentId = (): string => db.collection('_ids').doc().id;
+export const validDate = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
 
 const requireString = (data: Record<string, unknown>, key: string): string => {
   const value = data[key];
@@ -49,19 +50,27 @@ const requireShiftAssignmentPermission = async (uid: string, action: 'add' | 'ed
   if (!allowed) throw new functions.https.HttpsError('permission-denied', 'You cannot manage shift assignments.');
 };
 
-const authorize = async (uid: string, employeeId: string, shiftIds: string[]): Promise<void> => {
+// Branch Managers are scoped to employees their branch covers on the given
+// dates (current members from memberSince, former members up to their last
+// day) and to the branch's own shifts.
+const authorize = async (
+  uid: string,
+  employeeId: string,
+  shiftIds: string[],
+  ranges: { fromDate?: string; toDate?: string }[],
+): Promise<void> => {
   if (!(await isBranchManager(uid))) return;
   const snapshot = await db.collection('branches').where('managerId', '==', uid).get();
   const allowed = snapshot.docs.some((document) => {
     const branch = document.data();
-    const employeeIds: string[] = branch.employeeIds ?? [];
     const allowedShiftIds: string[] = branch.shiftIds ?? [];
-    return employeeIds.includes(employeeId) && shiftIds.every((id) => allowedShiftIds.includes(id));
+    return ranges.every((range) => branchCoversEmployee(branch, employeeId, range.fromDate, range.toDate))
+      && shiftIds.every((id) => allowedShiftIds.includes(id));
   });
   if (!allowed) throw new functions.https.HttpsError('permission-denied', 'The employee or shift is outside your branch.');
 };
 
-const getEmployee = async (employeeId: string): Promise<EmployeeIdentity> => {
+export const getEmployee = async (employeeId: string): Promise<EmployeeIdentity> => {
   const snapshot = await db.collection('employees').doc(employeeId).get();
   if (!snapshot.exists) throw new functions.https.HttpsError('not-found', 'Employee not found.');
   const data = snapshot.data()!;
@@ -70,7 +79,7 @@ const getEmployee = async (employeeId: string): Promise<EmployeeIdentity> => {
   return { id: snapshot.id, employeeCode, employeeName: typeof data.employeeName === 'string' ? data.employeeName : '' };
 };
 
-const readSlots = async (transaction: admin.firestore.Transaction): Promise<Slot[]> => {
+export const readSlots = async (transaction: admin.firestore.Transaction): Promise<Slot[]> => {
   const snapshot = await transaction.get(db.collection('shifts'));
   return snapshot.docs.map((document) => ({
     id: document.id,
@@ -117,7 +126,7 @@ const findAssignmentIndex = (employees: Assignment[], selectedId: string, employ
 // An employee may hold multiple same-day shifts as long as their time
 // windows do not overlap, so conflict requires overlapping date ranges
 // AND overlapping shift times.
-const assertNoOverlap = (
+export const assertNoOverlap = (
   slots: Slot[],
   employee: EmployeeIdentity,
   proposed: Assignment,
@@ -153,7 +162,7 @@ export const addExistingShiftAssignment = callable(async (data, uid) => {
   const shiftId = requireString(data, 'shiftId');
   const dates = requireDateRange(data);
   await requireShiftAssignmentPermission(uid, 'add');
-  await authorize(uid, employeeId, [shiftId]);
+  await authorize(uid, employeeId, [shiftId], [dates]);
   const employee = await getEmployee(employeeId);
   const newId = assignmentId();
   await db.runTransaction(async (transaction) => {
@@ -176,7 +185,7 @@ export const updateExistingShiftAssignment = callable(async (data, uid) => {
   const selectedAssignmentId = requireString(data, 'assignmentId');
   const dates = requireDateRange(data);
   await requireShiftAssignmentPermission(uid, 'edit');
-  await authorize(uid, employeeId, [sourceShiftId, destinationShiftId]);
+  await authorize(uid, employeeId, [sourceShiftId, destinationShiftId], [dates]);
   const employee = await getEmployee(employeeId);
   const legacyFromDate = typeof data.legacyFromDate === 'string' ? data.legacyFromDate : undefined;
   const legacyToDate = typeof data.legacyToDate === 'string' ? data.legacyToDate : undefined;
@@ -188,6 +197,7 @@ export const updateExistingShiftAssignment = callable(async (data, uid) => {
     if (!source || !destination) throw new functions.https.HttpsError('not-found', 'Source or destination shift not found.');
     const index = findAssignmentIndex(source.employees, selectedAssignmentId, employee, legacyFromDate, legacyToDate);
     const selected = source.employees[index];
+    await authorize(uid, employeeId, [], [selected]);
     resultingId = selected.assignmentId ?? assignmentId();
     assertNoOverlap(slots, employee, dates, { startTime: destination.startTime, endTime: destination.endTime }, { shiftId: sourceShiftId, index });
     const entry: Assignment = { assignmentId: resultingId, employeeId, employeeCode: employee.employeeCode, employeeName: employee.employeeName, ...dates };
@@ -208,7 +218,6 @@ export const removeExistingShiftAssignment = callable(async (data, uid) => {
   const shiftId = requireString(data, 'shiftId');
   const selectedAssignmentId = requireString(data, 'assignmentId');
   await requireShiftAssignmentPermission(uid, 'delete');
-  await authorize(uid, employeeId, [shiftId]);
   const employee = await getEmployee(employeeId);
   const legacyFromDate = typeof data.legacyFromDate === 'string' ? data.legacyFromDate : undefined;
   const legacyToDate = typeof data.legacyToDate === 'string' ? data.legacyToDate : undefined;
@@ -217,6 +226,7 @@ export const removeExistingShiftAssignment = callable(async (data, uid) => {
     if (!snapshot.exists) throw new functions.https.HttpsError('not-found', 'Shift not found.');
     const employees: Assignment[] = snapshot.data()?.employees ?? [];
     const index = findAssignmentIndex(employees, selectedAssignmentId, employee, legacyFromDate, legacyToDate);
+    await authorize(uid, employeeId, [shiftId], [employees[index]]);
     transaction.update(snapshot.ref, { employees: employees.filter((_, candidateIndex) => candidateIndex !== index), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
   });
   return { success: true };
@@ -230,7 +240,7 @@ export const changeExistingShiftAssignmentForDate = callable(async (data, uid) =
   const date = requireString(data, 'date');
   if (!validDate(date)) throw new functions.https.HttpsError('invalid-argument', 'Invalid shift date.');
   await requireShiftAssignmentPermission(uid, 'edit');
-  await authorize(uid, employeeId, [sourceShiftId, destinationShiftId]);
+  await authorize(uid, employeeId, [sourceShiftId, destinationShiftId], [{ fromDate: date, toDate: date }]);
   const employee = await getEmployee(employeeId);
   await db.runTransaction(async (transaction) => {
     const slots = await readSlots(transaction);

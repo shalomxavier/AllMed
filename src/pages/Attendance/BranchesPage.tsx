@@ -17,6 +17,8 @@ import {
   doc,
   writeBatch,
 } from 'firebase/firestore';
+import { assignEmployeeBranch } from '@/services/firestore/branchTransferService';
+import { initialBranchStartDate } from '@/utils/branchHistory';
 
 interface Branch {
   id: string;
@@ -38,6 +40,8 @@ interface Employee {
   employeeCode?: string;
   employeeName?: string;
   employmentStatus?: string;
+  workLocation?: string;
+  dateOfJoining?: string;
 }
 
 interface Shift {
@@ -130,7 +134,9 @@ export const BranchesPage: React.FC = () => {
           id: d.id, 
           employeeCode: employeeData.employeeCode, 
           employeeName: employeeData.employeeName,
-          employmentStatus: employeeData.employmentStatus
+          employmentStatus: employeeData.employmentStatus,
+          workLocation: employeeData.workLocation || '',
+          dateOfJoining: employeeData.dateOfJoining || '',
         });
       });
       setEmployees(data);
@@ -294,11 +300,11 @@ export const BranchesPage: React.FC = () => {
     try {
       const db = getFirestore();
       const branchName = name.trim();
+      const existingMemberIds = editingBranch?.employeeIds || [];
       const payload = {
         name: branchName,
         managerId: managerId || '',
         managerName: selectedManager?.name || '',
-        employeeIds: selectedEmployeeIds,
         shiftIds: selectedShiftIds,
         deviceIds: selectedDeviceIds,
       };
@@ -310,19 +316,30 @@ export const BranchesPage: React.FC = () => {
       } else {
         const docRef = await addDoc(collection(db, 'branches'), {
           ...payload,
+          employeeIds: [],
           createdAt: serverTimestamp(),
         });
         branchId = docRef.id;
       }
 
-      // Update workLocation for all selected employees
-      if (selectedEmployeeIds.length > 0) {
+      // Keep existing members' workLocation in step with a renamed branch.
+      if (existingMemberIds.length > 0 && editingBranch?.name !== branchName) {
         const batch = writeBatch(db);
-        selectedEmployeeIds.forEach((employeeId) => {
-          const employeeRef = doc(db, 'employees', employeeId);
-          batch.update(employeeRef, { workLocation: branchName });
+        existingMemberIds.forEach((employeeId) => {
+          batch.update(doc(db, 'employees', employeeId), { workLocation: branchName });
         });
         await batch.commit();
+      }
+
+      // Newly added employees have no branch yet (others must be transferred
+      // from the employee page), so record their first stint.
+      const addedEmployees = employees.filter((e) => selectedEmployeeIds.includes(e.id) && !existingMemberIds.includes(e.id));
+      for (const employee of addedEmployees) {
+        await assignEmployeeBranch({
+          employeeId: employee.id,
+          toBranchId: branchId,
+          effectiveDate: initialBranchStartDate(employee.dateOfJoining),
+        });
       }
 
       closeModal();
@@ -494,7 +511,18 @@ export const BranchesPage: React.FC = () => {
                 </select>
               </div>
               <MultiSelectDropdown
-                items={employees.map(e => ({ id: e.id, name: e.employeeName || 'Unnamed', subtitle: e.employeeCode || '' }))}
+                items={employees.map((e) => {
+                  const isMember = (editingBranch?.employeeIds || []).includes(e.id);
+                  const otherBranch = isMember ? undefined : branches.find((b) => b.id !== editingBranch?.id && (b.employeeIds || []).includes(e.id))?.name
+                    || (e.workLocation && e.workLocation !== editingBranch?.name ? e.workLocation : undefined);
+                  const hint = isMember ? 'Transfer from the employee page to move' : otherBranch ? `In ${otherBranch} · transfer from the employee page` : '';
+                  return {
+                    id: e.id,
+                    name: e.employeeName || 'Unnamed',
+                    subtitle: [e.employeeCode, hint].filter(Boolean).join(' · '),
+                    disabled: Boolean(hint),
+                  };
+                })}
                 selectedIds={selectedEmployeeIds}
                 onChange={setSelectedEmployeeIds}
                 label="Employees"
